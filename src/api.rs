@@ -140,6 +140,37 @@ pub struct GroupMember {
     pub admin: bool,
 }
 
+/// Biệt danh người dùng đã đặt (uid → biệt danh). Đệm 2 giây để render không chạm DB mỗi khung hình.
+pub fn user_aliases() -> std::sync::Arc<HashMap<String, String>> {
+    type Cache = Option<(std::time::Instant, std::sync::Arc<HashMap<String, String>>)>;
+    static CACHE: std::sync::Mutex<Cache> = std::sync::Mutex::new(None);
+    let mut slot = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, map)) = slot.as_ref() {
+        if at.elapsed() < std::time::Duration::from_secs(2) {
+            return map.clone();
+        }
+    }
+    let map: std::sync::Arc<HashMap<String, String>> = std::sync::Arc::new(
+        core()
+            .db
+            .setting("user_aliases")
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default(),
+    );
+    *slot = Some((std::time::Instant::now(), map.clone()));
+    map
+}
+
+/// Biệt danh của một người theo uid (hoặc id toàn cục), nếu có.
+pub fn alias_for<'a>(aliases: &'a HashMap<String, String>, uid: &str, global: &str) -> Option<&'a str> {
+    [uid, global]
+        .iter()
+        .filter(|k| !k.is_empty())
+        .find_map(|k| aliases.get(*k))
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+}
+
 /// Chỉ mục tra cứu thành viên nhóm `O(1)` dùng chung qua `Arc<GroupMemberIndex>` trên `AppStore`
 /// để không phải clone toàn bộ `Vec<GroupMember>` trên từng dòng tin nhắn ở 120Hz.
 #[derive(Clone, PartialEq, Debug, Default)]

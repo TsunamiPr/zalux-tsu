@@ -602,6 +602,7 @@ fn compute_mention_candidates(
     draft: &str,
     is_group: bool,
     group_members: &[api::GroupMember],
+    aliases: &std::collections::HashMap<String, String>,
 ) -> Option<(usize, String, bool, Vec<api::GroupMember>)> {
     if !is_group {
         return None;
@@ -618,17 +619,21 @@ fn compute_mention_candidates(
         .iter()
         .filter(|m| !m.name.is_empty())
         .filter(|m| {
+            let alias = api::alias_for(aliases, &m.uid, &m.global);
             ql.is_empty()
-                || m.name.to_lowercase().contains(&ql)
-                || (!q_ascii.is_empty() && fold_vi_ascii(&m.name).contains(&q_ascii))
+                || [Some(m.name.as_str()), alias].into_iter().flatten().any(|n| {
+                    n.to_lowercase().contains(&ql)
+                        || (!q_ascii.is_empty() && fold_vi_ascii(n).contains(&q_ascii))
+                })
         })
         .cloned()
         .collect();
     // Ưu tiên tên bắt đầu bằng từ khoá lên đầu danh sách để bấm Tab/Enter chọn ngay kết quả sát nhất.
     if !ql.is_empty() {
         list.sort_by_key(|m| {
-            let nl = m.name.to_lowercase();
-            let na = fold_vi_ascii(&m.name);
+            let shown = api::alias_for(aliases, &m.uid, &m.global).unwrap_or(&m.name);
+            let nl = shown.to_lowercase();
+            let na = fold_vi_ascii(shown);
             let starts = nl.starts_with(&ql) || (!q_ascii.is_empty() && na.starts_with(&q_ascii));
             let word_starts = nl.split_whitespace().any(|w| w.starts_with(&ql))
                 || (!q_ascii.is_empty() && na.split_whitespace().any(|w| w.starts_with(&q_ascii)));
@@ -959,7 +964,7 @@ impl ComposerView {
             let grp = s.active_thread().map(|t| t.group).unwrap_or(false);
             (grp, s.group_info.members.clone())
         };
-        let (at, q, include_all, list) = compute_mention_candidates(&draft, is_group, &members)?;
+        let (at, q, include_all, list) = compute_mention_candidates(&draft, is_group, &members, &api::user_aliases())?;
         if self.mention_dismissed_at == Some(at) {
             return None;
         }
@@ -1639,6 +1644,11 @@ impl ComposerView {
             let item_pos = idx + usize::from(include_all);
             let is_sel = selected_idx == item_pos;
             let mname = m.name.clone();
+            let aliases = api::user_aliases();
+            let shown_name = match api::alias_for(&aliases, &m.uid, &m.global) {
+                Some(al) if al != m.name.trim() => format!("{al} ({})", m.name),
+                _ => m.name.clone(),
+            };
             let next_draft = format!("{base}@{mname} ");
             let mut row = div()
                 .id(SharedString::from(format!("mn-{idx}-{}", m.uid)))
@@ -1684,7 +1694,7 @@ impl ComposerView {
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(pal.text)
                         .truncate()
-                        .child(m.name.clone()),
+                        .child(shown_name),
                 );
 
             if m.admin {
@@ -2667,7 +2677,7 @@ impl Render for ComposerView {
         }
         let can_send = !draft.trim().is_empty() || !pending_att.is_empty();
 
-        let mention_ctx = compute_mention_candidates(&draft, is_group, &group_members);
+        let mention_ctx = compute_mention_candidates(&draft, is_group, &group_members, &api::user_aliases());
         if let Some((at_pos, ref q, include_all, ref list)) = mention_ctx {
             let query_key = format!("{at_pos}:{q}");
             if self.mention_last_query != query_key {
@@ -3143,4 +3153,20 @@ mod tests {
         assert_eq!(kept_partial[0].0, 10..12);
     }
 
+
+    #[test]
+    fn mention_search_matches_nickname_but_keeps_real_name() {
+        let members = vec![api::GroupMember {
+            uid: "222".into(),
+            name: "Nguyễn Văn Toàn".into(),
+            avatar: String::new(),
+            admin: false,
+            global: String::new(),
+        }];
+        let aliases = [("222".to_string(), "Sếp Béo".to_string())].into_iter().collect();
+        let (_, _, _, list) =
+            compute_mention_candidates("@sep", true, &members, &aliases).unwrap();
+        // Tên chèn vào tin vẫn là tên gốc để không lộ biệt danh cho cả nhóm.
+        assert_eq!(list[0].name, "Nguyễn Văn Toàn");
+    }
 }

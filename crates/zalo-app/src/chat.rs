@@ -1118,7 +1118,9 @@ impl AppCore {
                     mtype,
                     &content,
                 );
-                if inserted {
+                let retimed = !matches!(mtype, "chat.delete" | "chat.undo" | "recall")
+                    && core_bg.db.adopt_server_ts(&tid_bg, mid_opt, ts);
+                if inserted || retimed {
                     touched = true;
                 }
                 if mtype != "chat.delete" && newest.as_ref().map(|n| ts > n.0).unwrap_or(true) {

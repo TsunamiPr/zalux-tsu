@@ -7163,6 +7163,24 @@ fn render_mention_rich_text(
         let s = store.read(cx);
         split_mentions(text, mentions, &s.group_info.members)
     };
+    // Hiện biệt danh thay cho tên gốc trong `@tag`. Chỉ đổi hiển thị, nội dung tin giữ nguyên.
+    let aliases = api::user_aliases();
+    let segs: Vec<MentionSegment> = segs
+        .into_iter()
+        .map(|seg| match seg {
+            MentionSegment::Mention { text, uid, is_all: false } => {
+                let global = member_index
+                    .resolve(&uid, text.trim_start_matches('@'))
+                    .map(|m| m.global.clone())
+                    .unwrap_or_default();
+                let text = api::alias_for(&aliases, &uid, &global)
+                    .map(|al| format!("@{al}"))
+                    .unwrap_or(text);
+                MentionSegment::Mention { text, uid, is_all: false }
+            }
+            other => other,
+        })
+        .collect();
     let has_mention = segs
         .iter()
         .any(|s| matches!(s, MentionSegment::Mention { .. }));
