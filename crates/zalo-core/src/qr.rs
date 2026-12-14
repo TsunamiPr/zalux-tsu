@@ -101,22 +101,13 @@ fn pc_login_payload(ctx: &Context, ts_sec: i64) -> serde_json::Value {
     })
 }
 
-/// Lab-only HTTP(S) proxy (e.g. `ZALO_LAB_PROXY=http://127.0.0.1:8080`).
-/// Cho phép định tuyến qua HTTPS proxy cục bộ khi biến môi trường proxy được cấu hình.
-pub fn lab_proxy() -> Option<String> {
-    std::env::var("ZALO_LAB_PROXY").ok().filter(|s| !s.is_empty())
-}
-
 pub fn http_client_ua(ua: &str) -> Result<reqwest::Client> {
-    let mut b = reqwest::Client::builder()
+    let b = crate::proxy::client_builder()
         .timeout(std::time::Duration::from_secs(20))
         .http1_only()
         .pool_idle_timeout(std::time::Duration::from_secs(15))
         .cookie_store(true)
         .user_agent(ua.to_string());
-    if let Some(p) = lab_proxy() {
-        b = b.proxy(reqwest::Proxy::all(p).map_err(|e| ZaloApiError::Message(e.to_string()))?);
-    }
     b.build().map_err(|e| ZaloApiError::Message(e.to_string()))
 }
 
@@ -126,29 +117,23 @@ pub fn http_client_ua(ua: &str) -> Result<reqwest::Client> {
 /// Bật song song `cookie_store(true)` + `.header("cookie", ...)` làm `reqwest` gửi **2 header `Cookie:`**
 /// (chứa `zpw_sek` cũ lẫn mới) khiến `getLoginInfo` trả lỗi `error_code: 102`!
 pub fn qr_http_client() -> Result<reqwest::Client> {
-    let mut b = reqwest::Client::builder()
+    let b = crate::proxy::client_builder()
         .timeout(std::time::Duration::from_secs(20))
         .http1_only()
         .pool_idle_timeout(std::time::Duration::from_secs(15))
         .cookie_store(false)
         .user_agent(crate::context::PC_USER_AGENT);
-    if let Some(p) = lab_proxy() {
-        b = b.proxy(reqwest::Proxy::all(p).map_err(|e| ZaloApiError::Message(e.to_string()))?);
-    }
     b.build().map_err(|e| ZaloApiError::Message(e.to_string()))
 }
 
 pub fn http_client() -> Result<reqwest::Client> {
-    let mut b = reqwest::Client::builder()
+    let b = crate::proxy::client_builder()
         .timeout(std::time::Duration::from_secs(20))
         // Zalo CDN đôi khi đóng HTTP/2 stream giữa poll → ép HTTP/1.1 cho ổn định.
         .http1_only()
         .pool_idle_timeout(std::time::Duration::from_secs(15))
         .cookie_store(true)
         .user_agent(crate::context::PC_USER_AGENT);
-    if let Some(p) = lab_proxy() {
-        b = b.proxy(reqwest::Proxy::all(p).map_err(|e| ZaloApiError::Message(e.to_string()))?);
-    }
     b.build().map_err(|e| ZaloApiError::Message(e.to_string()))
 }
 

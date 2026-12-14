@@ -15,7 +15,14 @@ pub enum ZaloApiError {
     #[error(transparent)]
     Url(#[from] url::ParseError),
     #[error(transparent)]
-    Http(#[from] reqwest::Error),
+    Http(reqwest::Error),
+}
+
+/// Bỏ URL khỏi lỗi HTTP: query chứa tham số đăng nhập/phiên, không được hiện lên UI hay log.
+impl From<reqwest::Error> for ZaloApiError {
+    fn from(e: reqwest::Error) -> Self {
+        Self::Http(e.without_url())
+    }
 }
 
 pub type Result<T> = std::result::Result<T, ZaloApiError>;

@@ -164,6 +164,31 @@ fn gcm_decrypt16(key: &[u8], buf: &[u8]) -> Result<Vec<u8>> {
 
 pub type WsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
+type WsHandshake = (
+    WsStream,
+    tokio_tungstenite::tungstenite::handshake::client::Response,
+);
+
+/// Như `connect_async` nhưng đi qua proxy nếu có cấu hình; TLS vẫn end-to-end tới Zalo.
+async fn connect_via_proxy(
+    req: tokio_tungstenite::tungstenite::handshake::client::Request,
+) -> std::result::Result<WsHandshake, String> {
+    let uri = req.uri();
+    let host = uri.host().ok_or("ws url thiếu host")?.to_string();
+    let port = uri
+        .port_u16()
+        .unwrap_or(if uri.scheme_str() == Some("ws") { 80 } else { 443 });
+    match crate::proxy::connect_tunnel(&host, port)
+        .await
+        .map_err(|e| e.to_string())?
+    {
+        Some(stream) => tokio_tungstenite::client_async_tls_with_config(req, stream, None, None)
+            .await
+            .map_err(|e| e.to_string()),
+        None => connect_async(req).await.map_err(|e| e.to_string()),
+    }
+}
+
 /// Kết quả mỗi lượt đọc WebSocket: phân biệt rõ event ứng dụng với tín hiệu sống (Ping/Pong)
 /// để vòng `live.rs` cập nhật watchdog phát hiện socket half-open chính xác.
 pub enum WsPoll {
@@ -200,7 +225,7 @@ impl WsConnection {
                 .parse()
                 .map_err(|e| ZaloApiError::Message(format!("ws ua: {e}")))?,
         );
-        let (stream, _) = tokio::time::timeout(Duration::from_secs(15), connect_async(req))
+        let (stream, _) = tokio::time::timeout(Duration::from_secs(15), connect_via_proxy(req))
             .await
             .map_err(|_| ZaloApiError::Message("ws connect timeout (15s)".into()))?
             .map_err(|e| ZaloApiError::Message(format!("ws connect: {e}")))?;

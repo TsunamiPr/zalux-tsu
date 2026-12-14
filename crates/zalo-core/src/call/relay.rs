@@ -92,6 +92,8 @@ fn dbg(line: &str) {
 
 impl RelayClient {
     pub fn bind() -> io::Result<Self> {
+        crate::proxy::check_calls_allowed()
+            .map_err(|m| io::Error::new(io::ErrorKind::PermissionDenied, m))?;
         let sock = UdpSocket::bind("0.0.0.0:0")?;
         sock.set_read_timeout(Some(Duration::from_millis(200)))?;
         Ok(Self {

@@ -805,6 +805,7 @@ pub async fn start(
     video: bool,
     members: &[(String, String, String)],
 ) -> Result<Value, String> {
+    zalo_core::proxy::check_calls_allowed()?;
     glog(
         core,
         format!(
@@ -1130,6 +1131,7 @@ pub async fn start(
 
 /// Nghe máy cuộc gọi nhóm đang đổ chuông.
 pub async fn accept(core: &Arc<AppCore>, call_id: &str) -> Result<Value, String> {
+    zalo_core::proxy::check_calls_allowed()?;
     let (ring, gen) = {
         let mut st = core.group.lock()?;
         let Some(ring) = st.ring.take() else {
@@ -2167,6 +2169,7 @@ pub async fn rejoin(
     avatar: &str,
     video: bool,
 ) -> Result<Value, String> {
+    zalo_core::proxy::check_calls_allowed()?;
     if core.group.active() || core.call.call_id().is_some() {
         return Err("đang có cuộc gọi".into());
     }

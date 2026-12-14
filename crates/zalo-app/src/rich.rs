@@ -3765,7 +3765,7 @@ pub async fn fetch_zinstant_payload(url: &str, cache_dir: &Path) -> Result<Strin
     if let Some(body) = read_cached(cache_dir, &url, CACHE_TTL_SECS) {
         return Ok(body);
     }
-    let client = reqwest::Client::builder()
+    let client = zalo_core::proxy::client_builder()
         .timeout(FETCH_TIMEOUT)
         .redirect(reqwest::redirect::Policy::limited(5))
         .build()

@@ -18,6 +18,7 @@ pub mod menu;
 pub mod modals;
 pub mod picker;
 pub mod profile;
+pub mod proxy_panel;
 pub mod rail;
 pub mod reaction;
 pub mod rich;
@@ -71,6 +72,7 @@ pub struct RootShell {
     contact_manager: Entity<contact_manager::ContactManagerModalView>,
     lightbox: Entity<lightbox::LightboxView>,
     modals: Entity<modals::GlobalModalsView>,
+    login_proxy: Entity<proxy_panel::ProxyPanelView>,
     pending_geom: Option<(f64, f64, bool)>,
     geom_save_seq: u64,
     last_title_unread: i64,
@@ -149,6 +151,8 @@ impl RootShell {
             cx.new(|cx| contact_manager::ContactManagerModalView::new(store.clone(), window, cx));
         let lightbox = cx.new(|cx| lightbox::LightboxView::new(store.clone(), cx));
         let modals = cx.new(|cx| modals::GlobalModalsView::new(store.clone(), window, cx));
+        let login_proxy =
+            cx.new(|cx| proxy_panel::ProxyPanelView::new(store.clone(), true, window, cx));
 
         let mut subs = Vec::new();
         subs.push(cx.observe_in(&store, window, |this, _, window, cx| {
@@ -285,6 +289,7 @@ impl RootShell {
             contact_manager,
             lightbox,
             modals,
+            login_proxy,
             pending_geom: None,
             geom_save_seq: 0,
             last_title_unread: -1,
@@ -1360,6 +1365,7 @@ impl Render for RootShell {
                         .w_full()
                         .child(login::render_login(&self.store, window, cx)),
                 )
+                .child(self.login_proxy.clone())
                 .when(!toast.is_empty(), |d| {
                     d.child(common::toast_banner(&toast, toast_error, pal))
                 });

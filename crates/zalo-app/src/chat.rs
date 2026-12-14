@@ -5789,7 +5789,7 @@ impl AppCore {
         body.extend_from_slice(&jpeg);
         body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
 
-        let client = reqwest::Client::builder()
+        let client = zalo_core::proxy::client_builder()
             .user_agent(zalo_core::context::PC_USER_AGENT)
             .build()
             .map_err(|e| e.to_string())?;
@@ -5887,12 +5887,9 @@ impl AppCore {
         body.extend_from_slice(&jpeg_bytes);
         body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
 
-        let mut builder = reqwest::Client::builder()
+        let builder = zalo_core::proxy::client_builder()
             .timeout(std::time::Duration::from_secs(30))
             .user_agent(zalo_core::context::PC_USER_AGENT);
-        if let Some(px) = zalo_core::qr::lab_proxy() {
-            builder = builder.proxy(reqwest::Proxy::all(px).map_err(|e| e.to_string())?);
-        }
         let client = builder.build().map_err(|e| e.to_string())?;
         let resp = client
             .post(&url)

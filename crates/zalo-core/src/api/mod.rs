@@ -67,7 +67,7 @@ fn shared_client() -> Result<&'static reqwest::Client> {
     static CLIENT: std::sync::OnceLock<std::result::Result<reqwest::Client, String>> =
         std::sync::OnceLock::new();
     let res = CLIENT.get_or_init(|| {
-        reqwest::Client::builder()
+        crate::proxy::client_builder()
             .timeout(std::time::Duration::from_secs(20))
             .pool_max_idle_per_host(6)
             .pool_idle_timeout(std::time::Duration::from_secs(45))

@@ -521,7 +521,7 @@ fn compact_release_notes(raw: &str) -> String {
 }
 
 fn build_http_client(timeout: Duration) -> Result<reqwest::Client, String> {
-    reqwest::Client::builder()
+    zalo_core::proxy::client_builder()
         .user_agent(format!("zalux-r/{CURRENT_VERSION}"))
         .timeout(timeout)
         .connect_timeout(Duration::from_secs(10))

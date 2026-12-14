@@ -6,6 +6,7 @@ pub mod context;
 pub mod crypto;
 pub mod error;
 pub mod login;
+pub mod proxy;
 pub mod qr;
 pub mod sync;
 pub mod utils;
