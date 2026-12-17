@@ -3173,7 +3173,14 @@ async fn settle_text_send(
         match sent_res {
             Ok((mid, without_quote)) => {
                 if s.active.as_deref() == Some(tid.as_str()) {
+                    // Echo có thể về trước phản hồi gửi: lấy giờ máy chủ của bản đó.
+                    let echo_ts = (!mid.is_empty())
+                        .then(|| s.messages.iter().find(|m| m.id == mid).map(|m| m.ts))
+                        .flatten();
                     if let Some(m) = s.messages.iter_mut().find(|m| m.id == pending_id) {
+                        if let Some(ts) = echo_ts {
+                            m.ts = ts;
+                        }
                         m.id = if mid.is_empty() {
                             m.cli_id.clone()
                         } else {
@@ -3191,6 +3198,7 @@ async fn settle_text_send(
                         m.failed = false;
                     }
                     dedupe_messages(&mut s.messages);
+                    s.messages.sort_by_key(|m| m.ts);
                     s.bump_messages_rev();
                     if !s.has_newer {
                         api::update_thread_msg_cache(&tid, &s.messages);

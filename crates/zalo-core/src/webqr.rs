@@ -80,13 +80,10 @@ fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
 /// Client KHÔNG cookie-store: dùng cho getLoginInfo (official không gửi Cookie;
 /// cookie lạ/khác session làm server trả 102).
 pub fn plain_client(ua: &str) -> Result<HttpClient> {
-    let mut b = reqwest::Client::builder()
+    let b = crate::proxy::client_builder()
         .timeout(std::time::Duration::from_secs(20))
         .http1_only()
         .user_agent(ua.to_string());
-    if let Some(px) = crate::qr::lab_proxy() {
-        b = b.proxy(reqwest::Proxy::all(px).map_err(|e| ZaloApiError::Message(e.to_string()))?);
-    }
     b.build().map_err(|e| ZaloApiError::Message(e.to_string()))
 }
 
@@ -119,14 +116,11 @@ pub fn jarred_client(path: &str, ua: &str) -> Result<HttpClient> {
         jar.add_cookie_str(&format!("{name}={value}; Domain={domain}"), &url);
     }
     eprintln!("[webqr] jarred_client ready");
-    let mut b = reqwest::Client::builder()
+    let b = crate::proxy::client_builder()
         .timeout(std::time::Duration::from_secs(20))
         .http1_only()
         .cookie_provider(Arc::new(jar))
         .user_agent(ua.to_string());
-    if let Some(px) = std::env::var("ZALO_LAB_PROXY").ok().filter(|s| !s.is_empty()) {
-        b = b.proxy(reqwest::Proxy::all(px).map_err(|e| ZaloApiError::Message(e.to_string()))?);
-    }
     b.build().map_err(|e| ZaloApiError::Message(e.to_string()))
 }
 

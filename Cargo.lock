@@ -2805,7 +2805,7 @@ dependencies = [
  "serde_json",
  "serde_urlencoded",
  "sync_wrapper",
- "system-configuration",
+ "system-configuration 0.6.1",
  "tokio",
  "tokio-rustls 0.26.6",
  "tokio-socks",
@@ -3256,9 +3256,11 @@ dependencies = [
  "percent-encoding",
  "pin-project-lite",
  "socket2",
+ "system-configuration 0.7.0",
  "tokio",
  "tower-service",
  "tracing",
+ "windows-registry 0.4.0",
 ]
 
 [[package]]
@@ -7252,6 +7254,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "system-configuration"
+version = "0.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a13f3d0daba03132c0aa9767f98351b3488edc2c100cda2d2ec2b04f3d8d3c8b"
+dependencies = [
+ "bitflags 2.13.2",
+ "core-foundation 0.9.4",
+ "system-configuration-sys",
+]
+
+[[package]]
 name = "system-configuration-sys"
 version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9311,6 +9324,8 @@ dependencies = [
  "hex",
  "hkdf",
  "hmac",
+ "http",
+ "hyper-util",
  "md5",
  "rand 0.8.8",
  "rand_chacha 0.3.1",
@@ -9321,10 +9336,12 @@ dependencies = [
  "sha2 0.10.9",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-socks",
  "tokio-tungstenite",
  "tungstenite",
  "url",
  "uuid",
+ "windows-registry 0.4.0",
  "zalo-media",
  "zstd",
 ]

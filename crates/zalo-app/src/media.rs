@@ -941,7 +941,7 @@ impl AppCore {
             .ok()
             .map(|p| p.cookies.trim().to_string())
             .unwrap_or_default();
-        let client = reqwest::Client::builder()
+        let client = zalo_core::proxy::client_builder()
             .connect_timeout(Duration::from_secs(20))
             .build()
             .map_err(|e| e.to_string())?;

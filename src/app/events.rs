@@ -1726,6 +1726,38 @@ fn refresh_friends_silent(store: Entity<AppStore>, cx: &mut App) {
 // Sự kiện hội thoại realtime (`chat-event`)
 // ---------------------------------------------------------------------------
 
+/// Áp giờ máy chủ cho tin đang hiển thị trong hội thoại đang mở. Khớp theo `msg_id`, hoặc
+/// theo `cliMsgId` cho tin còn ở trạng thái `pending-*` (echo về trước phản hồi HTTP).
+/// Trả `true` nếu giờ thật sự thay đổi.
+pub(crate) fn apply_retime(
+    s: &mut AppStore,
+    tid: &str,
+    msg_id: &str,
+    cli_id: &str,
+    ts: i64,
+) -> bool {
+    if ts <= 0 || (msg_id.is_empty() && cli_id.is_empty()) || s.active.as_deref() != Some(tid) {
+        return false;
+    }
+    let pending_id = format!("pending-{cli_id}");
+    let Some(m) = s.messages.iter_mut().find(|m| {
+        (!msg_id.is_empty() && m.id == msg_id)
+            || (!cli_id.is_empty() && (m.cli_id == cli_id || m.id == pending_id))
+    }) else {
+        return false;
+    };
+    if m.ts == ts {
+        return false;
+    }
+    let old = std::mem::replace(&mut m.ts, ts);
+    s.messages.sort_by_key(|m| m.ts);
+    s.bump_messages_rev();
+    if let Some(t) = s.threads.iter_mut().find(|t| t.id == tid && t.last_ts == old) {
+        t.last_ts = ts;
+    }
+    true
+}
+
 pub fn handle_chat_event(store: &Entity<AppStore>, payload: Value, cx: &mut App) {
     if !store.read(cx).logged_in {
         return;
@@ -1754,6 +1786,20 @@ pub fn handle_chat_event(store: &Entity<AppStore>, payload: Value, cx: &mut App)
         && !store.read(cx).app_lock.locked();
 
     match kind {
+        // Giờ máy chủ về sau khi tin tự gửi đã hiện với giờ máy này.
+        "retime" => {
+            let msg_id = payload.get("msgId").and_then(|x| x.as_str()).unwrap_or("");
+            let cli_id = payload.get("cliMsgId").and_then(|x| x.as_str()).unwrap_or("");
+            let ts = payload.get("ts").and_then(|x| x.as_i64()).unwrap_or(0);
+            store.update(cx, |s, cx| {
+                if apply_retime(s, &tid, msg_id, cli_id, ts) {
+                    if !s.has_newer {
+                        api::update_thread_msg_cache(&tid, &s.messages);
+                    }
+                    cx.notify();
+                }
+            });
+        }
         "message" => {
             let mut m = api::message_from_event(&payload);
             let my_uid = store.read(cx).my_uid.clone();
@@ -1891,6 +1937,10 @@ pub fn handle_chat_event(store: &Entity<AppStore>, payload: Value, cx: &mut App)
                     });
 
                     if let Some(idx) = dup_idx {
+                        // Echo tin của mình mang giờ máy chủ: thay giờ tạm theo đồng hồ máy.
+                        if m.mine && !m.pending && !m.id.is_empty() && m.ts > 0 {
+                            s.messages[idx].ts = m.ts;
+                        }
                         merge_duplicate_message(&mut s.messages[idx], m);
                         dedupe_messages(&mut s.messages);
                         s.messages.sort_by_key(|x| x.ts);
@@ -3425,5 +3475,74 @@ mod notification_sender_tests {
             resolve_notification_sender_name(&threads, &friends, "9999", "9999", "Khách lạ", false),
             "Khách lạ"
         );
+    }
+}
+
+#[cfg(test)]
+mod retime_tests {
+    use super::*;
+
+    fn store_with(msgs: Vec<api::Message>) -> AppStore {
+        let mut s = AppStore::new();
+        s.active = Some("t1".into());
+        s.threads.push(api::Thread { id: "t1".into(), last_ts: 5_000, ..Default::default() });
+        s.messages = msgs;
+        s
+    }
+
+    fn msg(id: &str, cli: &str, ts: i64) -> api::Message {
+        api::Message { id: id.into(), cli_id: cli.into(), ts, ..Default::default() }
+    }
+
+    #[test]
+    fn retime_matches_by_server_id_and_resorts() {
+        let mut s = store_with(vec![msg("a", "ca", 4_000), msg("b", "cb", 5_000)]);
+        assert!(apply_retime(&mut s, "t1", "a", "", 4_900 + 200));
+        assert_eq!(s.messages.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["b", "a"]);
+        assert_eq!(s.messages[1].ts, 5_100);
+        // Không đổi giờ thì không báo thay đổi.
+        assert!(!apply_retime(&mut s, "t1", "a", "", 5_100));
+    }
+
+    #[test]
+    fn retime_matches_pending_message_by_cli_msg_id() {
+        let mut s = store_with(vec![msg("pending-77", "77", 5_000)]);
+        assert!(apply_retime(&mut s, "t1", "srv-1", "77", 4_000));
+        assert_eq!(s.messages[0].ts, 4_000);
+        // Cập nhật cả giờ cuối của hội thoại khi nó đang trỏ vào tin này.
+        assert_eq!(s.threads[0].last_ts, 4_000);
+        // Khớp theo `cli_id` khi id đã được đổi sang id máy chủ.
+        let mut s = store_with(vec![msg("srv-1", "77", 5_000)]);
+        assert!(apply_retime(&mut s, "t1", "", "77", 4_500));
+    }
+
+    #[test]
+    fn retime_ignores_other_threads_unknown_messages_and_bad_input() {
+        let mut s = store_with(vec![msg("a", "ca", 4_000)]);
+        assert!(!apply_retime(&mut s, "other", "a", "", 9_000));
+        assert!(!apply_retime(&mut s, "t1", "zzz", "nope", 9_000));
+        assert!(!apply_retime(&mut s, "t1", "", "", 9_000));
+        assert!(!apply_retime(&mut s, "t1", "a", "", 0));
+        assert_eq!(s.messages[0].ts, 4_000);
+    }
+
+    /// `live.rs` phát `retime` qua kênh `chat-event`, nên nhánh phải nằm trong
+    /// `handle_chat_event`; đặt nhầm trong `handle_event` thì sự kiện bị bỏ qua.
+    #[test]
+    fn retime_arm_lives_in_the_chat_event_handler() {
+        let src = include_str!("events.rs");
+        let prod = src.split("#[cfg(test)]\nmod retime_tests").next().unwrap();
+        let chat = prod.split("pub fn handle_chat_event(").nth(1).unwrap();
+        assert!(chat.contains("\"retime\" =>"));
+        let event_fn = prod
+            .split("pub fn handle_event(")
+            .nth(1)
+            .unwrap()
+            .split("pub(crate) fn apply_retime")
+            .next()
+            .unwrap();
+        assert!(!event_fn.contains("\"retime\""));
+        let live = include_str!("../../crates/zalo-app/src/live.rs");
+        assert!(live.contains("\"chat-event\"") && live.contains("\"type\": \"retime\""));
     }
 }

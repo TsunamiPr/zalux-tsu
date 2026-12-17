@@ -26,14 +26,20 @@ thiserror = "2"
 rand = "0.8"
 hex = "0.4"
 flate2 = "1"
-reqwest = { version = "0.12", default-features = false, features = ["json", "default-tls", "cookies"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "net", "sync"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "default-tls", "cookies", "socks"] }
+tokio-socks = "0.5"
+http = "1"
+hyper-util = { version = "0.1", default-features = false, features = ["client-proxy", "client-proxy-system"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "net", "sync", "io-util"] }
 tungstenite = "0.21"
 tokio-tungstenite = { version = "0.21", features = ["rustls-tls-native-roots"] }
 futures-util = "0.3"
 uuid = { version = "1", features = ["v4"] }
 getrandom = "0.3"
 zstd = "0.13"
+
+[target.'cfg(windows)'.dependencies]
+windows-registry = ">=0.3, <0.7"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }

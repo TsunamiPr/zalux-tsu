@@ -3021,6 +3021,33 @@ fn merge_call_content(old: &str, new: &str) -> String {
         )
     }
 
+    /// Ghi đè giờ của tin đã lưu bằng giờ máy chủ. Tin tự gửi được lưu tạm theo đồng hồ máy
+    /// này, lệch với giờ mà người nhận thấy. CHỈ gọi với `ts` đến từ máy chủ (WS / lịch sử).
+    /// Trả `true` nếu có tin được sửa.
+    pub fn adopt_server_ts(&self, thread_id: &str, msg_id: Option<&str>, ts: i64) -> bool {
+        let Some(mid) = valid_msg_id(msg_id) else {
+            return false;
+        };
+        // Chỉ nhận mốc mili-giây hợp lý, tránh ghi đè bằng 0 hoặc giá trị tính theo giây.
+        if ts < 1_000_000_000_000 {
+            return false;
+        }
+        let Ok(conn) = self.lock() else {
+            return false;
+        };
+        let changed = conn
+            .execute(
+                "UPDATE messages SET ts = ?1 WHERE thread_id = ?2 AND msg_id = ?3 AND ts <> ?1",
+                rusqlite::params![ts, thread_id, mid],
+            )
+            .unwrap_or(0);
+        let _ = conn.execute(
+            "UPDATE conversations SET last_ts = ?1 WHERE id = ?2 AND last_msg_id = ?3 AND last_ts <> ?1",
+            rusqlite::params![ts, thread_id, mid],
+        );
+        changed > 0
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn cache_message_inner(
         &self,
@@ -12397,4 +12424,25 @@ mod tests {
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0]["msg_id"], "m_ht");
     }
+
+    #[test]
+    fn server_ts_replaces_local_clock_ts() {
+        let dir = std::env::temp_dir().join(format!("zalux-ts-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Db::open(&dir).unwrap();
+        let local = 1_800_000_600_000; // đồng hồ máy nhanh 10 phút
+        let server = 1_800_000_000_000;
+        db.cache_message("u1", "me", "", "chào", local, Some("m1"), Some("c1"), "webchat", "");
+        db.update_conversation_last("u1", "user", "chào", "webchat", local, "m1", "c1");
+        // Bản echo trùng msgId không tự đổi giờ.
+        db.cache_message("u1", "me", "", "chào", server, Some("m1"), None, "webchat", "");
+        assert!(!db.adopt_server_ts("u1", Some("m1"), 0));
+        assert!(db.adopt_server_ts("u1", Some("m1"), server));
+        assert!(!db.adopt_server_ts("u1", Some("m1"), server));
+        let row = db.conversations().into_iter().find(|r| r.id == "u1").unwrap();
+        assert_eq!(row.last_ts, server);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
 }

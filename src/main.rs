@@ -358,6 +358,9 @@ fn configure_safe_stdio_log_windows() {
 }
 
 fn main() {
+    // Phải chạy trước mọi kết nối mạng.
+    zalo_core::proxy::init();
+
     // Chế độ kiểm tra API liên tục không cần mở GUI (`--api-check` / `--api-watch [giây]`
     // hoặc `ZALUX_API_CHECK=1` / `ZALUX_API_WATCH=60`).
     if let Some(watch_secs) = selftest::cli_api_check_mode() {

@@ -1500,6 +1500,14 @@ fn dispatch_chat(core: &AppCore, me_uid: &str, v: &Value) {
                 &msg_type,
                 &content_json,
             );
+            let retimed = !matches!(msg_type.as_str(), "chat.delete" | "chat.undo" | "recall")
+                && core.db.adopt_server_ts(&thread, mid_opt, ts);
+            if retimed && !inserted {
+                core.emit(
+                    "chat-event",
+                    json!({"type": "retime", "thread_id": thread, "msgId": msg_id, "cliMsgId": cli_msg_id, "ts": ts}),
+                );
+            }
             // Registry hội thoại cập nhật theo tin realtime (thread lạ/OA chưa
             // từng sync cũng có mặt trong `threads()`); notice xoá tin hoặc tin
             // đã bị xoá/ẩn/thu hồi trước đó tuyệt đối không được ghi đè văn bản gốc lên preview.

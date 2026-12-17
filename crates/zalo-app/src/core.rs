@@ -230,7 +230,7 @@ impl AppCore {
         if let Some(c) = self.upload_http.get() {
             return Ok(c.clone());
         }
-        let built = reqwest::Client::builder()
+        let built = zalo_core::proxy::client_builder()
             .timeout(std::time::Duration::from_secs(120))
             .http1_only()
             .pool_idle_timeout(std::time::Duration::from_secs(30))

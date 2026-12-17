@@ -1,13 +1,20 @@
-//! Cấu hình proxy dùng chung cho mọi kết nối TCP (HTTP API, tải media, cập nhật, WebSocket).
+//! Proxy dùng chung cho mọi kết nối TCP (HTTP API, tải media, cập nhật, WebSocket).
 //!
-//! Nguồn cấu hình (ưu tiên từ trên xuống): biến môi trường `ZALUX_PROXY`, `ZALO_LAB_PROXY`
-//! (tên cũ), rồi giá trị đã lưu do ứng dụng truyền vào [`init`]. Cấu hình chỉ đọc một lần
-//! khi khởi động; đổi proxy cần khởi động lại.
+//! Nguồn cấu hình (ưu tiên từ trên xuống), **không có cài đặt trong ứng dụng**:
+//! 1. biến môi trường `ZALUX_PROXY` (hoặc tên cũ `ZALO_LAB_PROXY`), chỉ dùng để ghi đè;
+//! 2. proxy của hệ thống: `ALL_PROXY`/`HTTPS_PROXY`/`HTTP_PROXY`/`NO_PROXY`, rồi
+//!    Windows (Internet Settings) hoặc macOS (System Settings → Network → Proxies).
+//!    Linux chỉ đọc biến môi trường.
 //!
-//! Nguyên tắc **fail-closed**: proxy đã khai báo nhưng sai cú pháp hoặc không kết nối được
-//! thì kết nối thất bại, không bao giờ âm thầm đi thẳng.
+//! Cấu hình chỉ đọc một lần khi khởi động; đổi proxy cần khởi động lại ứng dụng.
+//! Máy đích nằm trong danh sách bỏ qua (`NO_PROXY` / `ProxyOverride`) và địa chỉ loopback đi thẳng.
+//!
+//! Nguyên tắc **fail-closed**: proxy đã khai báo nhưng sai cú pháp, hoặc thuộc loại chưa hỗ trợ
+//! (PAC, SOCKS4, proxy HTTPS), thì kết nối thất bại, không bao giờ âm thầm đi thẳng.
 
 use std::sync::OnceLock;
+
+use hyper_util::client::proxy::matcher::{Intercept, Matcher};
 
 use base64::Engine as _;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -33,13 +40,13 @@ pub struct ProxyConfig {
     pub auth: Option<(String, String)>,
 }
 
-enum State {
-    Direct,
-    Active(ProxyConfig),
+/// Nguồn quyết định proxy cho từng đích.
+pub(crate) enum Source {
+    Matcher(Matcher),
     Invalid(String),
 }
 
-static STATE: OnceLock<State> = OnceLock::new();
+static SOURCE: OnceLock<Source> = OnceLock::new();
 
 fn percent_decode(s: &str) -> String {
     let b = s.as_bytes();
@@ -69,6 +76,13 @@ fn percent_encode(s: &str) -> String {
             _ => format!("%{b:02X}"),
         })
         .collect()
+}
+
+// Không derive: `Debug` mặc định sẽ in cả mật khẩu.
+impl std::fmt::Debug for ProxyConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.redacted())
+    }
 }
 
 impl ProxyConfig {
@@ -201,65 +215,242 @@ impl ProxyConfig {
     }
 }
 
-fn env_value() -> Option<String> {
+fn env_override() -> Option<String> {
     ["ZALUX_PROXY", "ZALO_LAB_PROXY"]
         .iter()
         .find_map(|k| std::env::var(k).ok().filter(|v| !v.trim().is_empty()))
 }
 
-fn resolve(value: Option<String>) -> State {
-    match value.filter(|v| !v.trim().is_empty()) {
-        None => State::Direct,
-        Some(v) => match ProxyConfig::parse(&v) {
-            Ok(c) => State::Active(c),
-            Err(e) => State::Invalid(e),
+#[cfg_attr(not(windows), allow(dead_code))]
+fn probe_uri() -> http::Uri {
+    http::Uri::from_static("https://chat.zalo.me/")
+}
+
+fn source_from_override(value: &str) -> Source {
+    match ProxyConfig::parse(value) {
+        Ok(c) => Source::Matcher(Matcher::builder().all(c.url()).build()),
+        Err(e) => Source::Invalid(format!("ZALUX_PROXY không hợp lệ: {e}")),
+    }
+}
+
+/// Cài đặt proxy của Windows (Internet Settings), tách riêng để kiểm thử được trên mọi nền tảng.
+#[derive(Default, Debug)]
+#[cfg_attr(not(windows), allow(dead_code))]
+struct IeSettings {
+    enabled: bool,
+    server: String,
+    bypass: String,
+    pac: String,
+}
+
+#[cfg(windows)]
+fn read_ie_settings() -> Option<IeSettings> {
+    let key = windows_registry::CURRENT_USER
+        .open("Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings")
+        .ok()?;
+    Some(IeSettings {
+        enabled: key.get_u32("ProxyEnable").unwrap_or(0) != 0,
+        server: key.get_string("ProxyServer").unwrap_or_default(),
+        bypass: key.get_string("ProxyOverride").unwrap_or_default(),
+        pac: key.get_string("AutoConfigURL").unwrap_or_default(),
+    })
+}
+
+/// `ProxyServer` dạng `http=a:1;https=b:2;socks=c:3` → (khóa viết thường, giá trị).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn parse_protocol_list(server: &str) -> Vec<(String, String)> {
+    server
+        .split(';')
+        .filter_map(|part| part.split_once('='))
+        .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_string()))
+        .filter(|(_, v)| !v.is_empty())
+        .collect()
+}
+
+/// `ProxyOverride` (`a.com;*.b.com;10.*;<local>`) → danh sách kiểu `NO_PROXY`.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn normalize_bypass(value: &str) -> String {
+    value
+        .split(';')
+        .map(str::trim)
+        .filter(|e| !e.is_empty())
+        .collect::<Vec<_>>()
+        .join(",")
+        .replace("*.", "")
+}
+
+/// Phần Windows mà `Matcher::from_system()` xử lý chưa đủ an toàn: script PAC và dạng
+/// danh sách theo giao thức. `None` = để `Matcher::from_system()` lo (dạng `host:port` đơn).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn source_from_ie(ie: &IeSettings, env_proxy_set: bool) -> Option<Source> {
+    // Biến môi trường luôn thắng cài đặt hệ thống (cùng thứ tự với `Matcher::from_system`).
+    if env_proxy_set {
+        return None;
+    }
+    if !ie.enabled {
+        return (!ie.pac.trim().is_empty()).then(|| {
+            Source::Invalid(
+                "Windows đang dùng script proxy tự động (PAC), chưa được hỗ trợ. \
+                 Hãy đặt proxy tĩnh trong Windows hoặc biến môi trường ZALUX_PROXY"
+                    .into(),
+            )
+        });
+    }
+    if !ie.server.contains('=') {
+        return None;
+    }
+    let list = parse_protocol_list(&ie.server);
+    let pick = |key: &str| list.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone());
+    let chosen = pick("https")
+        .or_else(|| pick("http"))
+        .or_else(|| pick("socks").map(|v| format!("socks5://{v}")));
+    let Some(url) = chosen else {
+        return Some(Source::Invalid("cấu hình proxy Windows không có mục http/https/socks".into()));
+    };
+    Some(Source::Matcher(
+        Matcher::builder()
+            .http(url.clone())
+            .https(url)
+            .no(normalize_bypass(&ie.bypass))
+            .build(),
+    ))
+}
+
+#[cfg_attr(test, allow(dead_code))]
+fn source_from_system() -> Source {
+    #[cfg(windows)]
+    if let Some(src) = read_ie_settings().and_then(|ie| {
+        let env_set = Matcher::from_env().intercept(&probe_uri()).is_some();
+        source_from_ie(&ie, env_set)
+    }) {
+        return src;
+    }
+    Source::Matcher(Matcher::from_system())
+}
+
+pub(crate) fn source() -> &'static Source {
+    SOURCE.get_or_init(|| match env_override() {
+        // Test của crate này không được phụ thuộc proxy của máy đang chạy test.
+        #[cfg(test)]
+        None => Source::Matcher(Matcher::builder().build()),
+        Some(v) => source_from_override(&v),
+        #[cfg(not(test))]
+        None => source_from_system(),
+    })
+}
+
+/// Quyết định cho một đích cụ thể.
+#[derive(Debug)]
+pub(crate) enum Route {
+    Direct,
+    Proxy(ProxyConfig),
+    /// Cấu hình proxy sai hoặc chưa hỗ trợ: từ chối kết nối thay vì đi thẳng.
+    Blocked(String),
+}
+
+fn is_loopback(host: &str) -> bool {
+    let h = host.trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase();
+    h == "localhost"
+        || h.ends_with(".localhost")
+        || h.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+fn config_from_intercept(i: &Intercept) -> std::result::Result<ProxyConfig, String> {
+    let uri = i.uri();
+    let (scheme, default_port) = match uri.scheme_str() {
+        Some("http") => (Scheme::Http, 80),
+        Some("socks5" | "socks5h") => (Scheme::Socks5, 1080),
+        Some(other) => return Err(format!("loại proxy '{other}' chưa được hỗ trợ")),
+        None => return Err("proxy thiếu giao thức".into()),
+    };
+    let host = uri.host().filter(|h| !h.is_empty()).ok_or("proxy thiếu máy chủ")?;
+    let port = uri.port_u16().unwrap_or(default_port);
+    let auth = if let Some((u, p)) = i.raw_auth() {
+        Some((u.to_string(), p.to_string()))
+    } else {
+        i.basic_auth()
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Basic "))
+            .and_then(|b| base64::engine::general_purpose::STANDARD.decode(b).ok())
+            .and_then(|raw| String::from_utf8(raw).ok())
+            .map(|s| match s.split_once(':') {
+                Some((u, p)) => (u.to_string(), p.to_string()),
+                None => (s, String::new()),
+            })
+    };
+    Ok(ProxyConfig { scheme, host: host.to_string(), port, auth })
+}
+
+pub(crate) fn route_with(src: &Source, scheme: &str, host: &str) -> Route {
+    if is_loopback(host) {
+        return Route::Direct;
+    }
+    let m = match src {
+        Source::Invalid(e) => return Route::Blocked(e.clone()),
+        Source::Matcher(m) => m,
+    };
+    let authority = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    };
+    let Ok(uri) = format!("{scheme}://{authority}/").parse::<http::Uri>() else {
+        return Route::Blocked("tên máy chủ đích không hợp lệ".into());
+    };
+    match m.intercept(&uri) {
+        None => Route::Direct,
+        Some(i) => match config_from_intercept(&i) {
+            Ok(c) => Route::Proxy(c),
+            Err(e) => Route::Blocked(e),
         },
     }
 }
 
-fn state() -> &'static State {
-    STATE.get_or_init(|| resolve(env_value()))
-}
-
-/// Gọi ngay đầu `main()`, trước mọi kết nối mạng. `saved` là giá trị lưu từ giao diện.
-pub fn init(saved: Option<String>) {
-    let _ = STATE.set(resolve(env_value().or(saved)));
-}
-
-/// `true` khi người dùng đã khai báo proxy (kể cả khai báo sai).
-pub fn is_configured() -> bool {
-    !matches!(state(), State::Direct)
-}
-
-/// Mô tả trạng thái đang chạy để hiển thị (đã ẩn mật khẩu).
-pub fn status() -> Option<std::result::Result<String, String>> {
-    match state() {
-        State::Direct => None,
-        State::Active(c) => Some(Ok(c.redacted())),
-        State::Invalid(e) => Some(Err(e.clone())),
+/// Gọi sớm trong `main()` để ghi log proxy đang dùng (đã ẩn mật khẩu) trước mọi kết nối mạng.
+pub fn init() {
+    match status() {
+        None => eprintln!("[proxy] không dùng proxy (kết nối trực tiếp)"),
+        Some(Ok(p)) => eprintln!("[proxy] dùng proxy {p}"),
+        Some(Err(e)) => eprintln!("[proxy] cấu hình proxy lỗi, mọi kết nối bị chặn: {e}"),
     }
+}
+
+/// `true` khi lưu lượng Zalo sẽ đi qua proxy (kể cả khi cấu hình sai và bị chặn).
+pub fn is_configured() -> bool {
+    !matches!(route_with(source(), "https", "chat.zalo.me"), Route::Direct)
+}
+
+/// Mô tả trạng thái đang chạy (đã ẩn mật khẩu). `None` = kết nối trực tiếp.
+pub fn status() -> Option<std::result::Result<String, String>> {
+    match route_with(source(), "https", "chat.zalo.me") {
+        Route::Direct => None,
+        Route::Proxy(c) => Some(Ok(c.redacted())),
+        Route::Blocked(e) => Some(Err(e)),
+    }
+}
+
+fn client_builder_with(src: &'static Source) -> reqwest::ClientBuilder {
+    // `no_proxy()` tắt cơ chế proxy riêng của reqwest để chỉ còn một nguồn quyết định duy nhất.
+    reqwest::Client::builder().no_proxy().proxy(reqwest::Proxy::custom(move |url| {
+        match route_with(src, url.scheme(), url.host_str()?) {
+            Route::Direct => None,
+            Route::Proxy(c) => Some(c.url()),
+            Route::Blocked(_) => Some(DEAD_PROXY.to_string()),
+        }
+    }))
 }
 
 /// Thay cho `reqwest::Client::builder()`: mọi HTTP client phải đi qua hàm này.
 pub fn client_builder() -> reqwest::ClientBuilder {
-    let builder = reqwest::Client::builder();
-    let url = match state() {
-        State::Direct => return builder,
-        State::Active(c) => c.url(),
-        State::Invalid(_) => DEAD_PROXY.to_string(),
-    };
-    match reqwest::Proxy::all(url).or_else(|_| reqwest::Proxy::all(DEAD_PROXY)) {
-        Ok(p) => builder.proxy(p),
-        Err(_) => builder,
-    }
+    client_builder_with(source())
 }
 
-/// Đường hầm cho kết nối thô (WebSocket). `None` = không cấu hình proxy, cứ kết nối thẳng.
+/// Đường hầm cho kết nối thô (WebSocket `wss`, cổng 443). `None` = đi thẳng.
 pub async fn connect_tunnel(host: &str, port: u16) -> Result<Option<TcpStream>> {
-    match state() {
-        State::Direct => Ok(None),
-        State::Active(c) => c.tunnel(host, port).await.map(Some),
-        State::Invalid(e) => Err(ZaloApiError::Message(format!("cấu hình proxy sai: {e}"))),
+    match route_with(source(), "https", host) {
+        Route::Direct => Ok(None),
+        Route::Proxy(c) => c.tunnel(host, port).await.map(Some),
+        Route::Blocked(e) => Err(ZaloApiError::Message(format!("cấu hình proxy sai: {e}"))),
     }
 }
 
@@ -268,7 +459,7 @@ pub async fn connect_tunnel(host: &str, port: u16) -> Result<Option<TcpStream>> 
 pub fn check_calls_allowed() -> std::result::Result<(), String> {
     let opted_in = std::env::var("ZALUX_PROXY_ALLOW_DIRECT_CALLS").as_deref() == Ok("1");
     if is_configured() && !opted_in {
-        return Err("Đang bật proxy: cuộc gọi bị tắt vì dùng UDP sẽ lộ IP thật".into());
+        return Err("Đang dùng proxy: cuộc gọi bị tắt vì dùng UDP sẽ lộ IP thật".into());
     }
     Ok(())
 }
@@ -277,6 +468,14 @@ pub fn check_calls_allowed() -> std::result::Result<(), String> {
 mod tests {
     use super::*;
     use tokio::net::TcpListener;
+
+    fn leak(s: Source) -> &'static Source {
+        Box::leak(Box::new(s))
+    }
+
+    fn all(url: &str) -> Source {
+        Source::Matcher(Matcher::builder().all(url).build())
+    }
 
     #[test]
     fn parses_supported_forms() {
@@ -301,8 +500,144 @@ mod tests {
             let err = ProxyConfig::parse(bad).err().unwrap();
             assert!(!err.contains("secret"));
         }
-        assert!(matches!(resolve(Some("garbage://x".into())), State::Invalid(_)));
-        assert!(matches!(resolve(Some("  ".into())), State::Direct));
+        let bad = source_from_override("garbage://x");
+        assert!(matches!(route_with(&bad, "https", "chat.zalo.me"), Route::Blocked(_)));
+    }
+
+    #[test]
+    fn system_style_proxy_values_are_routed() {
+        let src = all("10.53.120.1:8080");
+        let Route::Proxy(c) = route_with(&src, "https", "chat.zalo.me") else { panic!() };
+        assert_eq!((c.scheme, c.host.as_str(), c.port), (Scheme::Http, "10.53.120.1", 8080));
+
+        let src = all("http://user:p%40ss@proxy.local:3128");
+        let Route::Proxy(c) = route_with(&src, "https", "chat.zalo.me") else { panic!() };
+        assert_eq!(c.auth, Some(("user".into(), "p@ss".into())));
+        assert_eq!(c.redacted(), "http://***@proxy.local:3128");
+
+        let src = all("socks5://u:p@127.0.0.1:1080");
+        let Route::Proxy(c) = route_with(&src, "https", "chat.zalo.me") else { panic!() };
+        assert_eq!((c.scheme, c.auth), (Scheme::Socks5, Some(("u".into(), "p".into()))));
+    }
+
+    #[test]
+    fn bypass_list_and_loopback_go_direct() {
+        let src = Source::Matcher(
+            Matcher::builder().all("http://p:8080").no("intranet.corp,10.0.0.0/8").build(),
+        );
+        assert!(matches!(route_with(&src, "https", "chat.zalo.me"), Route::Proxy(_)));
+        assert!(matches!(route_with(&src, "https", "wiki.intranet.corp"), Route::Direct));
+        assert!(matches!(route_with(&src, "https", "10.1.2.3"), Route::Direct));
+        for h in ["localhost", "127.0.0.1", "[::1]", "::1", "foo.localhost"] {
+            assert!(matches!(route_with(&src, "https", h), Route::Direct), "{h}");
+        }
+    }
+
+    #[test]
+    fn unsupported_or_invalid_proxy_fails_closed() {
+        let src = all("socks4://1.2.3.4:1080");
+        assert!(matches!(route_with(&src, "https", "chat.zalo.me"), Route::Blocked(_)));
+        let src = Source::Invalid("x".into());
+        assert!(matches!(route_with(&src, "https", "chat.zalo.me"), Route::Blocked(_)));
+        // Ngay cả đích loopback cũng chỉ đi thẳng, không bao giờ qua proxy chết.
+        assert!(matches!(route_with(&src, "http", "127.0.0.1"), Route::Direct));
+    }
+
+    fn source_from_ie_t(ie: &IeSettings) -> Option<Source> {
+        source_from_ie(ie, false)
+    }
+
+    #[test]
+    fn env_proxy_wins_over_windows_settings() {
+        let ie = IeSettings { enabled: false, pac: "http://wpad/x.pac".into(), ..Default::default() };
+        assert!(source_from_ie(&ie, true).is_none());
+        assert!(source_from_ie(&ie, false).is_some());
+    }
+
+    #[test]
+    fn windows_protocol_list_and_pac() {
+        let ie = |enabled, server: &str, pac: &str| IeSettings {
+            enabled,
+            server: server.into(),
+            bypass: "*.corp.local;10.*;<local>".into(),
+            pac: pac.into(),
+        };
+        // Dạng đơn: để Matcher::from_system xử lý.
+        assert!(source_from_ie_t(&ie(true, "1.2.3.4:8080", "")).is_none());
+        // Tắt proxy và không có PAC: đi thẳng.
+        assert!(source_from_ie_t(&ie(false, "1.2.3.4:8080", "")).is_none());
+        // Chỉ có PAC: không đánh giá được nên chặn.
+        assert!(matches!(
+            source_from_ie_t(&ie(false, "", "http://wpad/proxy.pac")),
+            Some(Source::Invalid(_))
+        ));
+        // Dạng danh sách: https thắng, rồi http, rồi socks.
+        let src = source_from_ie_t(&ie(true, "http=1.1.1.1:80;https=2.2.2.2:443;socks=3.3.3.3:1", ""))
+            .unwrap();
+        let Route::Proxy(c) = route_with(&src, "https", "chat.zalo.me") else { panic!() };
+        assert_eq!((c.host.as_str(), c.port), ("2.2.2.2", 443));
+        assert!(matches!(route_with(&src, "https", "a.corp.local"), Route::Direct));
+        let src = source_from_ie_t(&ie(true, "socks=3.3.3.3:1080", "")).unwrap();
+        let Route::Proxy(c) = route_with(&src, "https", "chat.zalo.me") else { panic!() };
+        assert_eq!(c.scheme, Scheme::Socks5);
+        assert!(matches!(
+            source_from_ie_t(&ie(true, "ftp=9.9.9.9:21", "")),
+            Some(Source::Invalid(_))
+        ));
+        assert_eq!(normalize_bypass("a.com; *.b.com ;10.*"), "a.com,b.com,10.*");
+    }
+
+    #[tokio::test]
+    async fn http_client_goes_through_the_proxy() {
+        let (port, h) = fake_http_proxy("HTTP/1.1 403 Forbidden\r\n\r\n").await;
+        let src = leak(all(&format!("http://127.0.0.1:{port}")));
+        let client = client_builder_with(src).build().unwrap();
+        assert!(client.get("https://chat.zalo.me/x").send().await.is_err());
+        let head = h.await.unwrap();
+        assert!(head.starts_with("CONNECT chat.zalo.me:443 HTTP/1.1\r\n"), "{head}");
+    }
+
+    #[tokio::test]
+    async fn blocked_config_never_reaches_the_network() {
+        let src = leak(Source::Invalid("sai".into()));
+        let client = client_builder_with(src).build().unwrap();
+        let err = client.get("https://chat.zalo.me/").send().await.err().unwrap();
+        assert!(err.is_connect() || err.is_request(), "{err}");
+    }
+
+    /// Mọi HTTP client phải tạo qua `proxy::client_builder()`; một `reqwest::Client::builder()`
+    /// trần sẽ âm thầm bỏ qua proxy (từng xảy ra với `api/text_send.rs`).
+    #[test]
+    fn no_raw_reqwest_client_builders_in_production_code() {
+        fn scan(dir: &std::path::Path, bad: &mut Vec<String>) {
+            for e in std::fs::read_dir(dir).unwrap().flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    if p.file_name().is_some_and(|n| n == "target" || n == "tests") {
+                        continue;
+                    }
+                    scan(&p, bad);
+                } else if p.extension().is_some_and(|x| x == "rs") {
+                    let text = std::fs::read_to_string(&p).unwrap();
+                    let prod = text.split("#[cfg(test)]").next().unwrap_or("");
+                    if prod.contains("reqwest::Client::builder()")
+                        || prod.contains("reqwest::ClientBuilder::new()")
+                    {
+                        bad.push(p.display().to_string());
+                    }
+                }
+            }
+        }
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut bad = Vec::new();
+        for d in ["crates/zalo-core/src", "crates/zalo-app/src", "crates/zalo-media/src", "src"] {
+            let dir = root.join(d);
+            if dir.exists() {
+                scan(&dir, &mut bad);
+            }
+        }
+        bad.retain(|p| !p.ends_with("zalo-core/src/proxy.rs") && !p.ends_with("zalo-core/src/proxy.rs\\"));
+        assert!(bad.is_empty(), "client reqwest bỏ qua proxy: {bad:?}");
     }
 
     async fn fake_http_proxy(reply: &'static str) -> (u16, tokio::task::JoinHandle<String>) {
