@@ -341,7 +341,8 @@ fn apply_tokens(cs: &mut CharStyle, st: &str) {
                 if let Ok(v) = tok[4..].parse::<u16>() {
                     // Zalo chuẩn dùng ind_1..ind_5 (mỗi cấp 16px), đồng thời tương thích ind_16 cũ.
                     let px = if v <= 5 { v * 16 } else { v };
-                    cs.indent = px.min(64);
+                    // Clamp 80px cho đủ ind_5 (80) — trước đây min(64) làm level 5 trượt về 64.
+                    cs.indent = px.min(80);
                 }
             }
             _ => {}

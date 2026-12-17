@@ -21,7 +21,18 @@ pub const GROUP_INFO_CACHE_CAP: usize = 64;
 pub const POLL_CACHE_CAP: usize = 256;
 pub const NOTIFS_READ_IDS_CAP: usize = 2048;
 
+/// Tra alias theo `uid` rồi `global`.
+pub fn alias_lookup<'a>(map: &'a HashMap<String, String>, uid: &str, global: &str) -> Option<&'a str> {
+    [uid, global]
+        .into_iter()
+        .map(str::trim)
+        .filter(|k| !k.is_empty() && *k != "0")
+        .find_map(|k| map.get(k).map(|a| a.trim()).filter(|a| !a.is_empty()))
+}
+
 pub struct AppStore {
+    pub wallpaper: super::wallpaper::Wallpapers,
+    pub app_lock: super::app_lock::AppLock,
     // --- Đăng nhập / Phiên ---
     pub session_gen: u64,
     pub logged_in: bool,
@@ -33,9 +44,14 @@ pub struct AppStore {
     pub qr_busy: bool,
     pub qr_name: String,
     pub qr_avatar: String,
+    /// Số lần UI tự động lấy lại mã QR liên tiếp do `expired` (#79).
+    /// Reset khi có tiến trình thật (scanned/confirmed) hoặc người dùng bấm thủ công.
+    pub qr_auto_retries: u8,
 
     // --- Hội thoại & Tin nhắn ---
     pub threads: Vec<api::Thread>,
+    /// Mốc tin đã xoá trong phiên, tránh khôi phục preview từ bản đồng bộ cũ.
+    cleared_thread_ts: HashMap<String, i64>,
     pub active: Option<String>,
     pub messages: Vec<api::Message>,
     pub messages_rev: u64,
@@ -203,6 +219,8 @@ pub struct AppStore {
     pub side_tab: usize,
     pub side_filter_open: bool,
     pub compact_layout: bool,
+    /// Giao diện một khung kiểu điện thoại khi cửa sổ hẹp (< 900px): danh sách <-> chat + viên nang nổi.
+    pub mobile_layout: bool,
     pub compact_sidebar_open: bool,
     pub sidebar_drawer_gen: u64,
     pub info_drawer_gen: u64,
@@ -223,6 +241,8 @@ pub struct AppStore {
     // --- Danh bạ, Lời mời kết bạn, Bình chọn, Thông báo, Tin ẩn ---
     pub contacts_tab: usize,
     pub friends: Vec<api::FriendItem>,
+    /// uid -> alias riêng, chỉ để hiển thị.
+    pub user_aliases: std::sync::Arc<HashMap<String, String>>,
     pub friends_loading: bool,
     pub incoming_reqs: Vec<api::FriendRequest>,
     pub sent_reqs: Vec<api::FriendRequest>,
@@ -249,6 +269,8 @@ pub struct AppStore {
     pub notifs_seen_ts: i64,
     pub notifs_read_ids: HashSet<String>,
     pub notifs_state_loaded: bool,
+    /// Các `thread_id` đang có tin chưa đọc nhắc tên mình (`@Tên` hoặc `@All`).
+    pub unread_mentions: HashSet<String>,
     pub saved_files: HashMap<String, String>,
     pub downloading_files: HashSet<String>,
     pub select_mode: bool,
@@ -293,6 +315,8 @@ impl AppStore {
         let sticker_recent = api::recent_stickers();
         let labels = api::cached_labels();
         Self {
+            wallpaper: Default::default(),
+            app_lock: Default::default(),
             session_gen: api::current_session_gen(),
             logged_in: false,
             account: String::new(),
@@ -303,7 +327,9 @@ impl AppStore {
             qr_busy: false,
             qr_name: String::new(),
             qr_avatar: String::new(),
+            qr_auto_retries: 0,
             threads: Vec::new(),
+            cleared_thread_ts: HashMap::new(),
             active: None,
             messages: Vec::new(),
             messages_rev: 0,
@@ -458,6 +484,7 @@ impl AppStore {
             side_tab: 0,
             side_filter_open: false,
             compact_layout: false,
+            mobile_layout: false,
             compact_sidebar_open: false,
             sidebar_drawer_gen: 0,
             info_drawer_gen: 0,
@@ -475,6 +502,7 @@ impl AppStore {
             pending_liquid_cues: Vec::new(),
             contacts_tab: 0,
             friends: Vec::new(),
+            user_aliases: std::sync::Arc::default(),
             friends_loading: false,
             incoming_reqs: Vec::new(),
             sent_reqs: Vec::new(),
@@ -501,6 +529,7 @@ impl AppStore {
             notifs_seen_ts: 0,
             notifs_read_ids: HashSet::new(),
             notifs_state_loaded: false,
+            unread_mentions: HashSet::new(),
             saved_files: HashMap::new(),
             downloading_files: HashSet::new(),
             select_mode: false,
@@ -793,6 +822,39 @@ impl AppStore {
         }
     }
 
+    /// Alias của thành viên (uid rồi global).
+    pub fn alias_of(&self, uid: &str, global: &str) -> Option<&str> {
+        alias_lookup(&self.user_aliases, uid, global)
+    }
+
+    /// Thay cả map; trả `true` nếu có đổi.
+    pub fn set_user_aliases(&mut self, map: HashMap<String, String>) -> bool {
+        if *self.user_aliases == map {
+            return false;
+        }
+        self.user_aliases = std::sync::Arc::new(map);
+        true
+    }
+
+    /// Vá một mục; alias rỗng là xoá.
+    pub fn patch_user_alias(&mut self, uid: &str, alias: &str) -> bool {
+        let uid = uid.trim();
+        if uid.is_empty() {
+            return false;
+        }
+        let alias = alias.trim();
+        if self.user_aliases.get(uid).map(|a| a.trim()).unwrap_or("") == alias {
+            return false;
+        }
+        let map = std::sync::Arc::make_mut(&mut self.user_aliases);
+        if alias.is_empty() {
+            map.remove(uid);
+        } else {
+            map.insert(uid.to_string(), alias.to_string());
+        }
+        true
+    }
+
     /// Trả về `true` nếu hội thoại nhóm `tid` đã bật khoá gửi tin nhắn (`lockSendMsg`)
     /// và tài khoản hiện tại không phải trưởng/phó nhóm.
     pub fn is_group_send_locked(&self, tid: &str) -> bool {
@@ -922,6 +984,8 @@ impl AppStore {
         self.pin_matched_tids.clear();
 
         self.threads.clear();
+        self.wallpaper = Default::default();
+        self.cleared_thread_ts.clear();
         self.active = None;
         self.messages.clear();
         self.loading_threads = false;
@@ -1038,6 +1102,7 @@ impl AppStore {
         self.gif_items.clear();
 
         self.friends.clear();
+        self.user_aliases = std::sync::Arc::default();
         self.friends_loading = false;
         self.incoming_reqs.clear();
         self.sent_reqs.clear();
@@ -1047,6 +1112,7 @@ impl AppStore {
         self.notifs_seen_ts = 0;
         self.notifs_read_ids.clear();
         self.notifs_state_loaded = false;
+        self.unread_mentions.clear();
         self.hidden_msgs_cache.clear();
         self.recalled_msgs.clear();
         self.recalled_total = 0;
@@ -1321,6 +1387,57 @@ impl AppStore {
         changed
     }
 
+    fn clear_thread_preview(t: &mut api::Thread) {
+        t.last.clear();
+        t.last_ts = 0;
+        t.last_mine = false;
+        t.last_sender.clear();
+        t.last_reaction = None;
+        t.has_my_msg = false;
+        t.unread = 0;
+    }
+
+    pub fn apply_deleted_history(&mut self, tid: &str, through_ts: i64) {
+        let thread = self.threads.iter_mut().find(|t| t.id == tid);
+        // Giữ tin mới đến trong lúc chờ deleteconver.
+        let has_newer = thread.as_ref().is_some_and(|t| t.last_ts > through_ts);
+        if !has_newer {
+            if let Some(t) = thread {
+                Self::clear_thread_preview(t);
+            }
+            let ts = self.cleared_thread_ts.entry(tid.to_string()).or_default();
+            *ts = (*ts).max(through_ts);
+            self.unread_mentions.remove(tid);
+            self.dismiss_peek_bubble(tid, false);
+        }
+        if self.active.as_deref() == Some(tid) {
+            self.chat_seq = self.chat_seq.wrapping_add(1);
+            self.loading_chat = false;
+            if has_newer {
+                self.messages.retain(|m| m.ts > through_ts);
+            } else {
+                self.active = None;
+                self.messages.clear();
+            }
+            self.bump_messages_rev();
+        }
+    }
+
+    pub fn filter_deleted_previews(&mut self, threads: &mut [api::Thread]) {
+        if self.cleared_thread_ts.is_empty() {
+            return;
+        }
+        for t in threads {
+            if let Some(&ts) = self.cleared_thread_ts.get(&t.id) {
+                if t.last_ts > ts {
+                    self.cleared_thread_ts.remove(&t.id);
+                } else {
+                    Self::clear_thread_preview(t);
+                }
+            }
+        }
+    }
+
     pub fn sync_unread_badge(&self) {
         system::SystemManager::set_unread(self.unread_total());
     }
@@ -1353,6 +1470,43 @@ impl AppStore {
         self.react_for = None;
         self.react_more_open = false;
         self.side_filter_open = false;
+    }
+
+    /// Kiểm tra xem có bất kỳ modal/overlay chặn toàn màn hình nào đang mở hay không
+    /// (nguồn sự thật duy nhất dùng chung giữa RootShell và MobileDockView để tránh lỗi Z-order).
+    pub fn has_blocking_modal(&self) -> bool {
+        self.app_lock.locked()
+            || self.settings_open
+            || self.sync_open
+            || self.storage_modal_open
+            || self.contact_manager_open.is_some()
+            || self.label_manager_open
+            || self.profile_modal_open
+            || self.person_card.is_some()
+            || self.group_popup_open
+            || self.lightbox.is_some()
+            || self.wallpaper.editor.is_some()
+            || self.forward_for.is_some()
+            || self.forward_batch.is_some()
+            || self.forward_media.is_some()
+            || self.poll_modal_open
+            || self.reminder_modal_open
+            || self.todo_modal_open
+            || self.poll_detail_modal.is_some()
+            || self.reminder_detail.is_some()
+            || self.sticker_preview_pack.is_some()
+            || self.msg_preview_modal.is_some()
+            || self.hide_conv_for.is_some()
+            || self.confirm_thread_act.is_some()
+            || self.add_to_group_for.is_some()
+            || self.logout_confirm
+            || self.react_detail.is_some()
+            || self.msg_detail.is_some()
+            || self.create_group_open
+            || self.invite_group_open
+            || self.group_call_pick_open
+            || self.group_call_invite_open
+            || self.send_card_open
     }
 
     pub fn close_overlay_modals(&mut self) {
@@ -1414,6 +1568,10 @@ impl AppStore {
     }
 
     pub fn emit_incoming_call_window(&mut self, cx: &mut Context<Self>) {
+        if self.app_lock.locked() {
+            cx.emit(AppEvent::SyncIncomingCallWindow(None));
+            return;
+        }
         let popup = if let Some(c) = self.call_state.as_ref().filter(|c| c.state == "incoming") {
             let quick_replies = if self.shell_settings.quick_reply_enabled {
                 self.shell_settings.quick_replies.clone()
@@ -1468,6 +1626,83 @@ impl AppStore {
         };
         cx.emit(AppEvent::SyncActiveCallWindow(snap));
     }
+
+    /// Kiểm tra hội thoại có tin chưa đọc đang nhắc tên mình (`@Tên` hoặc `@All`) hay không.
+    pub fn thread_has_unread_mention(&self, thread: &api::Thread) -> bool {
+        if thread.unread == 0 {
+            return false;
+        }
+        if self.unread_mentions.contains(&thread.id) {
+            return true;
+        }
+        let my_name = if !self.me.name.trim().is_empty() {
+            self.me.name.trim()
+        } else {
+            self.account.trim()
+        };
+        text_mentions_me(&thread.last, my_name, thread.group)
+    }
+}
+
+/// Kiểm tra chuỗi văn bản (hoặc preview tin cuối) có chứa `@<tên mình>` hay `@All` hay không.
+/// Yêu cầu trước ký tự `@` là đầu chuỗi hoặc không phải chữ/số để tránh nhận nhầm email (`a@b.com`).
+pub fn text_mentions_me(text: &str, my_name: &str, is_group: bool) -> bool {
+    if !text.contains('@') {
+        return false;
+    }
+    let text_lower = text.to_lowercase();
+    let name_lower = my_name.trim().to_lowercase();
+    let mut targets: Vec<&str> = Vec::with_capacity(3);
+    if !name_lower.is_empty() {
+        targets.push(name_lower.as_str());
+    }
+    if is_group {
+        targets.push("all");
+        targets.push("mọi người");
+    }
+    if targets.is_empty() {
+        return false;
+    }
+    for (at_idx, _) in text_lower.match_indices('@') {
+        let prev_ok = text_lower[..at_idx]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_alphanumeric());
+        if !prev_ok {
+            continue;
+        }
+        let after = &text_lower[at_idx + 1..];
+        for target in &targets {
+            if let Some(rest) = after.strip_prefix(target) {
+                let next_ok = rest.chars().next().is_none_or(|c| !c.is_alphanumeric());
+                if next_ok {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Kiểm tra một tin nhắn đến có nhắc tên tài khoản hiện tại hay không
+/// (ưu tiên mảng `mentions` chuẩn Zalo theo `uid` / `"-1"` `@All`, fallback theo văn bản `@Tên`).
+pub fn message_mentions_me(
+    m: &api::Message,
+    my_uid: &str,
+    my_name: &str,
+    is_group: bool,
+) -> bool {
+    if m.mine || m.kind == "chat.undo" {
+        return false;
+    }
+    let uid = my_uid.trim();
+    if m.mentions.iter().any(|sp| {
+        let su = sp.uid.trim();
+        (!uid.is_empty() && su == uid) || (is_group && su == "-1")
+    }) {
+        return true;
+    }
+    text_mentions_me(&m.text, my_name, is_group)
 }
 
 // ---------------------------------------------------------------------------
@@ -1780,5 +2015,60 @@ mod draft_tests {
         assert!(s.peek_hovered_tid.is_none());
         assert!(!s.peek_timer_running);
         assert!(!s.unread_peek_open);
+    }
+
+    #[test]
+    fn detects_unread_mentions_by_uid_all_and_text_without_email_false_positives() {
+        let mut msg_uid = api::Message {
+            text: "vào xem gấp".into(),
+            mentions: vec![api::MentionSpan {
+                uid: "1001".into(),
+                pos: 0,
+                len: 0,
+            }],
+            ..Default::default()
+        };
+        assert!(message_mentions_me(&msg_uid, "1001", "Nguyễn Quang Tâm", true));
+        assert!(!message_mentions_me(&msg_uid, "9999", "Nguyễn Quang Tâm", true));
+        msg_uid.mine = true;
+        assert!(!message_mentions_me(&msg_uid, "1001", "Nguyễn Quang Tâm", true));
+
+        let msg_all = api::Message {
+            text: "@All họp lúc 9h".into(),
+            mentions: vec![api::MentionSpan {
+                uid: "-1".into(),
+                pos: 0,
+                len: 4,
+            }],
+            ..Default::default()
+        };
+        assert!(message_mentions_me(&msg_all, "1001", "Tâm", true));
+        assert!(!message_mentions_me(&msg_all, "1001", "Tâm", false));
+
+        assert!(text_mentions_me("@Nguyễn Quang Tâm trả lời nhé", "Nguyễn Quang Tâm", true));
+        assert!(!text_mentions_me("mail@all.com là email", "Tâm", true));
+        assert!(!text_mentions_me("test@nguyễn quang tâm", "Nguyễn Quang Tâm", true));
+    }
+}
+
+#[cfg(test)]
+mod alias_tests {
+    use super::*;
+
+    #[test]
+    fn alias_of_matches_uid_then_global_and_ignores_blank() {
+        let mut s = AppStore::new();
+        s.patch_user_alias("u1", "  Sếp  ");
+        s.patch_user_alias("g2", "Bạn thân");
+        s.patch_user_alias("u3", "   ");
+        assert_eq!(s.alias_of("u1", ""), Some("Sếp"));
+        assert_eq!(s.alias_of("u2", "g2"), Some("Bạn thân"));
+        assert_eq!(s.alias_of("u1", "g2"), Some("Sếp"));
+        assert_eq!(s.alias_of("u3", ""), None);
+        assert_eq!(s.alias_of("", "0"), None);
+        assert_eq!(s.alias_of("nobody", ""), None);
+        s.patch_user_alias("u1", "");
+        assert_eq!(s.alias_of("u1", ""), None);
+        assert!(!s.set_user_aliases(HashMap::from([("g2".into(), "Bạn thân".into())])));
     }
 }

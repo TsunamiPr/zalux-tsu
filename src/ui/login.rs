@@ -10,9 +10,10 @@
 use std::sync::Arc;
 
 use gpui::prelude::*;
+use crate::ui::zoom::px;
 use gpui::{
     AnyElement, App, AsyncApp, Entity, FontWeight, ImageSource, ObjectFit, RenderImage, Window,
-    div, img, px,
+    div, img,
 };
 use serde_json::json;
 
@@ -434,14 +435,16 @@ pub fn render_login(store: &Entity<AppStore>, _window: &mut Window, cx: &mut App
     div()
         .id("login-screen")
         .size_full()
+        .overflow_y_scroll()
         .bg(pal.bg)
         .flex()
         .flex_col()
         .items_center()
-        .justify_center()
         .p(px(20.0))
         .child(
             div()
+                .my_auto()
+                .flex_shrink_0()
                 .w_full()
                 .max_w(px(360.0))
                 .rounded(px(18.0))

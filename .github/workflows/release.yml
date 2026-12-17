@@ -167,16 +167,20 @@ jobs:
         env:
           CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true
           perl -v
           cmake --version
           cargo build --release --bin zalux-r
-      - name: Verify Windows release tests pass (reuses release deps)
+      - name: Verify Windows release tests (zalux-r)
         shell: pwsh
         env:
           CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
-        run: |
-          cargo test --release --bin zalux-r -- --skip live
-          cargo test --release -p zalo-media --lib
+        run: cargo test --release --bin zalux-r -- --skip live
+      - name: Verify Windows release tests (zalo-media)
+        shell: pwsh
+        env:
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
+        run: cargo test --release -p zalo-media --lib
       - name: Fetch pinned FFmpeg essentials for Windows (ffmpeg.exe + ffprobe.exe)
         shell: pwsh
         run: |
@@ -210,6 +214,7 @@ jobs:
       - name: Package Windows Installer (Zalux-Setup-x64.exe) & Portable (.zip)
         shell: pwsh
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true
           $versionLine = Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1
           $version = $versionLine.Matches[0].Groups[1].Value
           New-Item -ItemType Directory -Force -Path dist/zalux-r-windows-x64/bin | Out-Null
@@ -264,13 +269,13 @@ jobs:
           cp "target/aarch64-apple-darwin/release/zalux-r" "$BIN"
           cp assets/zalux.png dist/Zalux.app/Contents/Resources/zalux.png
 
-          # Build multi-resolution Apple .icns icon from assets/zalux.png
+          # Build multi-resolution Apple .icns icon
           ICONSET="dist/Zalux.iconset"
           mkdir -p "$ICONSET"
           for sz in 16 32 128 256 512; do
-            sips -z $sz $sz assets/zalux.png --out "$ICONSET/icon_${sz}x${sz}.png" >/dev/null
+            sips -z $sz $sz assets/zalux-macos.png --out "$ICONSET/icon_${sz}x${sz}.png" >/dev/null
             sz2=$((sz * 2))
-            sips -z $sz2 $sz2 assets/zalux.png --out "$ICONSET/icon_${sz}x${sz}@2x.png" >/dev/null
+            sips -z $sz2 $sz2 assets/zalux-macos.png --out "$ICONSET/icon_${sz}x${sz}@2x.png" >/dev/null
           done
           iconutil -c icns "$ICONSET" -o dist/Zalux.app/Contents/Resources/Zalux.icns
           rm -rf "$ICONSET"
@@ -398,9 +403,9 @@ jobs:
           ICONSET="dist/Zalux.iconset"
           mkdir -p "$ICONSET"
           for sz in 16 32 128 256 512; do
-            sips -z $sz $sz assets/zalux.png --out "$ICONSET/icon_${sz}x${sz}.png" >/dev/null
+            sips -z $sz $sz assets/zalux-macos.png --out "$ICONSET/icon_${sz}x${sz}.png" >/dev/null
             sz2=$((sz * 2))
-            sips -z $sz2 $sz2 assets/zalux.png --out "$ICONSET/icon_${sz}x${sz}@2x.png" >/dev/null
+            sips -z $sz2 $sz2 assets/zalux-macos.png --out "$ICONSET/icon_${sz}x${sz}@2x.png" >/dev/null
           done
           iconutil -c icns "$ICONSET" -o dist/Zalux.app/Contents/Resources/Zalux.icns
           rm -rf "$ICONSET"

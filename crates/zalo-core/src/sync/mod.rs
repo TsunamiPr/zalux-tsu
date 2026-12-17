@@ -298,7 +298,7 @@ pub async fn download(url: &str) -> Result<Vec<u8>> {
         std::sync::OnceLock::new();
     let client = CLIENT
         .get_or_init(|| {
-            crate::proxy::client_builder()
+            reqwest::Client::builder()
                 .connect_timeout(std::time::Duration::from_secs(15))
                 .timeout(std::time::Duration::from_secs(120))
                 .pool_max_idle_per_host(8)

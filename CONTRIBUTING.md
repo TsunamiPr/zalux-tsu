@@ -4,8 +4,9 @@ Cảm ơn bạn đã quan tâm và muốn cải thiện Zalux. Mọi báo lỗi,
 
 ## Quy trình nhanh trước khi gửi PR
 
-1. Fork repo và tạo nhánh riêng từ nhánh chính cho từng thay đổi rõ ràng.
-2. Đảm bảo toàn bộ cổng kiểm tra chạy xanh trên máy của bạn:
+1. **Đọc định hướng & thảo luận trước với tính năng lớn:** Kiểm tra [ROADMAP.md](ROADMAP.md) và [docs/DESIGN_PHILOSOPHY.md](docs/DESIGN_PHILOSOPHY.md). Nếu bạn định triển khai tính năng mới hoặc thay đổi giao diện đáng kể, hãy bình luận/mở Issue để chốt thiết kế trước khi viết mã (tránh trùng lặp PR hoặc lệch hướng UI).
+2. **Mỗi PR một mục tiêu độc lập (Atomic PR):** Fork repo và tạo nhánh riêng từ nhánh chính cho **một** vấn đề hoặc tính năng rõ ràng; không gộp nhiều thay đổi không liên quan vào chung một PR.
+3. Đảm bảo toàn bộ cổng kiểm tra chạy xanh trên máy của bạn:
 
 ```bash
 cargo check
@@ -14,13 +15,14 @@ cargo test -p zalo-app
 cargo clippy --bin zalux-r -- -D clippy::correctness -D clippy::let_underscore_future
 ```
 
-3. Mô tả ngắn gọn vấn đề, cách sửa và kết quả đã kiểm thử trong phần mô tả PR (nếu sửa giao diện, hãy đính kèm ảnh chụp trước/sau).
+4. Mô tả ngắn gọn vấn đề, cách sửa và kết quả đã kiểm thử trong phần mô tả PR (nếu sửa giao diện, hãy đính kèm ảnh chụp trước/sau ở cả chế độ Tối và Sáng).
 
 ## Nguyên tắc kỹ thuật chung
 
 - **Thuần Rust + GPUI:** không đưa Electron, WebView, GTK hay WebKitGTK quay lại dự án.
 - **Giữ mượt giao diện:** mọi thao tác SQLite, mạng, đọc/ghi tệp lớn, giải mã media hoặc tải cập nhật phải chạy nền trên Tokio (`crate::app::spawn_bg`), không chặn luồng UI chính.
 - **Sẵn sàng đa nền tảng:** các phụ thuộc hoặc syscall riêng của Linux/Windows/macOS phải được tách rõ bằng `#[cfg(target_os = "...")]` và `[target.'cfg(...)'.dependencies]` trong `Cargo.toml`.
+- **Nhất quán giao diện & UX:** Tuân thủ [docs/DESIGN_PHILOSOPHY.md](docs/DESIGN_PHILOSOPHY.md) — giữ thanh Rail gọn, bố cục Settings không "FOMO" kéo dài, dùng đúng control chuẩn (ví dụ thanh trượt kéo thả dùng chung thay cho nút `+ / −` thô), không gây giật bố cục.
 - **An toàn dữ liệu:** không lưu secret/cookie dạng rõ trên đĩa; giữ nguyên kiểm tra HTTPS + SHA-256/Ed25519 của trình cập nhật.
 
 ## Quy chuẩn về Quyền riêng tư, Giới hạn nền tảng & Phạm vi không tiếp nhận

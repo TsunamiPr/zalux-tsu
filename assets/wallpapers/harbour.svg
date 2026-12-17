@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="48" height="36" viewBox="0 0 1200 900">
+  <defs>
+    <linearGradient id="sky" x2="0" y2="1">
+      <stop stop-color="#afbbcc"/><stop offset=".7" stop-color="#efb7a4"/><stop offset="1" stop-color="#ffdbac"/>
+    </linearGradient>
+    <linearGradient id="bay" x2="0" y2="1">
+      <stop stop-color="#e8a184"/><stop offset=".44" stop-color="#967b82"/><stop offset="1" stop-color="#304660"/>
+    </linearGradient>
+    <path id="gull" d="M0 0Q21-5 30 9Q39-9 55-13Q38-10 29 2Q18-6 0 0Z"/>
+  </defs>
+  <path fill="url(#sky)" d="M0 0H1200V515H0Z"/>
+  <circle cx="333" cy="410" r="115" fill="#fff3ce"/>
+  <g fill="#845464">
+    <use href="#gull" x="762" y="222"/><use href="#gull" transform="translate(836 203) scale(.65)"/>
+    <use href="#gull" transform="translate(788 258) scale(.4)"/>
+  </g>
+  <path fill="#d5917c" d="M0 392L84 438L141 428L291 487L391 501L529 515H0ZM1200 388L1071 406L1040 443L882 473L830 515H1200Z"/>
+  <path fill="#9d6770" d="M0 457L150 482L230 515H0ZM1200 444L1094 472L1000 485L910 515H1200Z"/>
+  <path fill="url(#bay)" d="M0 514H1200V900H0Z"/>
+  <path fill="#ffe0ac" d="M258 514H408L386 519H282ZM223 533L466 529L302 538ZM291 550L398 544L348 553ZM196 572L438 560L367 570ZM305 590L426 581L375 591ZM258 617L458 607L321 620ZM258 655L390 644L359 651ZM283 687L472 675L396 684ZM219 744L356 734L310 743Z"/>
+  <path fill="#e3a491" d="M0 634L319 646L0 649ZM456 578L695 586L622 586ZM931 541L1200 533V542ZM690 698L952 680L1020 691ZM0 787L429 801L0 797ZM916 764L1200 742V756Z"/>
+  <path fill="#3e3a51" d="M760 600Q861 615 967 592L938 620H796ZM880 595V347H884V595Z"/>
+  <path fill="#b94835" d="M870 356Q831 447 777 464L784 504L756 579Q824 557 871 581Z"/>
+  <path fill="#ed7846" d="M890 405L955 562L891 583Z"/>
+  <path fill="none" stroke="#833932" stroke-width="3" d="M781 470L870 451M784 504L871 493M769 544L871 533"/>
+  <path fill="#4b4058" opacity=".7" d="M769 635L965 627L895 641ZM792 654L897 647L931 654ZM923 662L877 668L811 667Z"/>
+  <path fill="#273952" d="M0 850L245 871L531 858L737 876L1200 830V900H0Z"/>
+</svg>

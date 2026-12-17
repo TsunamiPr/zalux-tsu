@@ -12,10 +12,11 @@ use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use gpui::prelude::*;
+use crate::ui::zoom::{logical, px};
 use gpui::{
     Animation, AnimationExt, AnyElement, App, AsyncApp, Context, Entity, FontWeight, Hsla,
-    KeyDownEvent, MouseButton, MouseDownEvent, SharedString, Subscription, Window, div,
-    ease_out_quint, linear_color_stop, linear_gradient, px,
+    KeyDownEvent, MouseButton, MouseDownEvent, ScrollHandle, SharedString, Subscription, Window,
+    div, ease_out_quint, linear_color_stop, linear_gradient,
 };
 use gpui_component::Sizable;
 use gpui_component::input::{Input, InputEvent, InputState};
@@ -29,7 +30,7 @@ use crate::app::{
 use crate::i18n::{Lang, t};
 use crate::ui::common::{
     action_btn, fmt_rel_time, fmt_size, fmt_time, modal_backdrop, pill_badge,
-    render_async_img, render_avatar, render_group_avatar,
+    render_async_img, render_avatar, render_group_avatar, vertical_scrollbar_auto,
 };
 use crate::ui::icons::{IconKind, icon};
 use crate::ui::media as m;
@@ -157,14 +158,15 @@ fn is_video_media(kind: &str, url: &str, href: &str, ms_video: bool) -> bool {
 }
 
 fn collect_all_links(media: &api::Media, messages: &[api::Message]) -> Vec<api::MediaLink> {
-    let mut out: Vec<api::MediaLink> = media
-        .links
-        .iter()
-        .filter(|l| profile::is_user_shared_link(&l.url))
-        .cloned()
-        .collect();
+    let mut seen: HashSet<String> = HashSet::with_capacity(media.links.len() + 16);
+    let mut out: Vec<api::MediaLink> = Vec::with_capacity(media.links.len() + 16);
+    for l in &media.links {
+        if profile::is_user_shared_link(&l.url) && seen.insert(l.url.clone()) {
+            out.push(l.clone());
+        }
+    }
     for l in profile::extract_links(messages, 64) {
-        if !out.iter().any(|x| x.url == l.url) {
+        if seen.insert(l.url.clone()) {
             let host = l
                 .url
                 .trim()
@@ -344,6 +346,13 @@ pub struct InfoPanelView {
     archive_search_input: Entity<InputState>,
     archive_tab: Option<usize>,
     archive_photo_limit: usize,
+    archive_file_limit: usize,
+    archive_link_limit: usize,
+    cached_links_key: (String, usize, usize, u64),
+    cached_links: Vec<api::MediaLink>,
+    cached_polls_tid: String,
+    cached_polls_rev: u64,
+    cached_polls: Vec<api::PollHistoryEntry>,
     collapsed: HashSet<&'static str>,
     editing_name: bool,
     auto_del_ttl: i64,
@@ -355,6 +364,8 @@ pub struct InfoPanelView {
     poll_hyd_key: String,
     last_tid: String,
     last_lang: Lang,
+    body_scroll: ScrollHandle,
+    arch_scroll: ScrollHandle,
     _subs: Vec<Subscription>,
 }
 
@@ -380,7 +391,14 @@ impl InfoPanelView {
             if this.last_tid != cur_tid {
                 this.last_tid = cur_tid;
                 this.archive_tab = None;
-                this.archive_photo_limit = 120;
+                this.archive_photo_limit = 48;
+                this.archive_file_limit = 50;
+                this.archive_link_limit = 50;
+                this.cached_links_key = (String::new(), 0, 0, 0);
+                this.cached_links.clear();
+                this.cached_polls_tid.clear();
+                this.cached_polls_rev = 0;
+                this.cached_polls.clear();
                 this.editing_name = false;
                 this.auto_del_open = false;
                 this.group_link.clear();
@@ -446,7 +464,14 @@ impl InfoPanelView {
             group_name_input,
             archive_search_input,
             archive_tab: None,
-            archive_photo_limit: 120,
+            archive_photo_limit: 48,
+            archive_file_limit: 50,
+            archive_link_limit: 50,
+            cached_links_key: (String::new(), 0, 0, 0),
+            cached_links: Vec::new(),
+            cached_polls_tid: String::new(),
+            cached_polls_rev: 0,
+            cached_polls: Vec::new(),
             collapsed,
             editing_name: false,
             auto_del_ttl: 0,
@@ -458,6 +483,8 @@ impl InfoPanelView {
             poll_hyd_key: String::new(),
             last_tid: String::new(),
             last_lang: lang,
+            body_scroll: ScrollHandle::new(),
+            arch_scroll: ScrollHandle::new(),
             _subs: subs,
         }
     }
@@ -492,6 +519,40 @@ impl InfoPanelView {
             let _ = this.update(cx, |view, cx| {
                 if view.auto_del_tid == tid_check {
                     view.auto_del_ttl = ttl;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Nạp danh sách bình chọn nhóm từ SQLite hoàn toàn trên luồng nền (`spawn_bg` + `spawn_blocking`)
+    /// và chỉ quét lại khi đổi nhóm hoặc có tín hiệu tin nhắn bình chọn mới (`poll_sig`),
+    /// tuyệt đối không quét `LIKE '%poll%'` đồng bộ trên luồng UI hay lặp lại theo tin nhắn thường.
+    fn fetch_polls_if_needed(&mut self, tid: &str, poll_sig: u64, cx: &mut Context<Self>) {
+        if tid.is_empty()
+            || (self.cached_polls_tid == tid && self.cached_polls_rev == poll_sig)
+        {
+            return;
+        }
+        if self.cached_polls_tid != tid {
+            self.cached_polls.clear();
+            self.cached_polls_tid = tid.to_string();
+        }
+        self.cached_polls_rev = poll_sig;
+        let tid_bg = tid.to_string();
+        let tid_check = tid.to_string();
+        cx.spawn(async move |this, cx| {
+            let list = spawn_bg(async move {
+                tokio::task::spawn_blocking(move || api::polls_for_thread(&tid_bg))
+                    .await
+                    .unwrap_or_default()
+            })
+            .await
+            .unwrap_or_default();
+            let _ = this.update(cx, |view, cx| {
+                if view.cached_polls_tid == tid_check && view.cached_polls_rev == poll_sig {
+                    view.cached_polls = list;
                     cx.notify();
                 }
             });
@@ -617,8 +678,8 @@ impl InfoPanelView {
                     .cursor_pointer()
                     .on_mouse_down(MouseButton::Right, move |ev, _, cx| {
                         cx.stop_propagation();
-                        let x = f32::from(ev.position.x) as f64;
-                        let y = f32::from(ev.position.y) as f64;
+                        let x = logical(ev.position.x) as f64;
+                        let y = logical(ev.position.y) as f64;
                         let u = ctx_url.clone();
                         let th = ctx_thumb.clone();
                         let mid = ctx_mid.clone();
@@ -856,8 +917,8 @@ impl InfoPanelView {
             .hover(move |s| s.bg(pal.surface3))
             .on_mouse_down(MouseButton::Right, move |ev, _, cx| {
                 cx.stop_propagation();
-                let x = f32::from(ev.position.x) as f64;
-                let y = f32::from(ev.position.y) as f64;
+                let x = logical(ev.position.x) as f64;
+                let y = logical(ev.position.y) as f64;
                 let u = url_rctx.clone();
                 let ti = title_rctx.clone();
                 let lp = local_rctx.clone();
@@ -988,8 +1049,8 @@ impl InfoPanelView {
             .hover(move |s| s.bg(pal.surface3))
             .on_mouse_down(MouseButton::Right, move |ev, _, cx| {
                 cx.stop_propagation();
-                let x = f32::from(ev.position.x) as f64;
-                let y = f32::from(ev.position.y) as f64;
+                let x = logical(ev.position.x) as f64;
+                let y = logical(ev.position.y) as f64;
                 let u = url_rctx.clone();
                 let ti = title_rctx.clone();
                 let th = thumb_rctx.clone();
@@ -1062,10 +1123,14 @@ impl InfoPanelView {
             .into_any_element()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_archive_view(
         &mut self,
         atab: usize,
-        media: &api::Media,
+        photos: &[api::MediaPhoto],
+        photos_total: usize,
+        files: &[api::MediaFile],
+        files_total: usize,
         all_links: &[api::MediaLink],
         saved_files: &HashMap<String, String>,
         downloading: &HashSet<String>,
@@ -1142,8 +1207,8 @@ impl InfoPanelView {
             .gap(px(6.0));
 
         for (ti, lbl, cnt) in [
-            (0usize, t(lang, "Ảnh/Video", "Media"), media.photos.len()),
-            (1usize, t(lang, "File", "Files"), media.files.len()),
+            (0usize, t(lang, "Ảnh/Video", "Media"), photos_total),
+            (1usize, t(lang, "File", "Files"), files_total),
             (2usize, t(lang, "Link", "Links"), all_links.len()),
         ] {
             let on = atab == ti;
@@ -1178,7 +1243,9 @@ impl InfoPanelView {
             .id("info-arch-scroll")
             .flex_1()
             .min_h(px(0.0))
+            .w_full()
             .overflow_y_scroll()
+            .track_scroll(&self.arch_scroll)
             .p(px(12.0))
             .flex()
             .flex_col()
@@ -1190,7 +1257,7 @@ impl InfoPanelView {
 
         match atab {
             0 => {
-                if media.photos.is_empty() {
+                if photos_total == 0 {
                     body = body.child(
                         div()
                             .text_size(px(12.0))
@@ -1198,15 +1265,15 @@ impl InfoPanelView {
                             .child(t(lang, "Chưa có ảnh/video", "No photos/videos yet")),
                     );
                 } else {
-                    let vis_limit = self.archive_photo_limit.max(120);
-                    body = body.child(self.render_photo_grid_3col(&media.photos, vis_limit, pal, cx));
-                    if media.photos.len() > vis_limit {
-                        let remaining = media.photos.len() - vis_limit;
+                    let vis_limit = self.archive_photo_limit.max(48);
+                    body = body.child(self.render_photo_grid_3col(photos, vis_limit, pal, cx));
+                    if photos_total > vis_limit {
+                        let remaining = photos_total - vis_limit;
                         let view_more = cx.entity().clone();
                         let lbl = if lang.is_en() {
-                            format!("Load more (+120) · {remaining} left")
+                            format!("Load more (+48) · {remaining} left")
                         } else {
-                            format!("Xem thêm (+120) · Còn {remaining} mục")
+                            format!("Xem thêm (+48) · Còn {remaining} mục")
                         };
                         body = body.child(
                             div()
@@ -1229,7 +1296,7 @@ impl InfoPanelView {
                                 .on_click(move |_, _, cx| {
                                     view_more.update(cx, |this, cx| {
                                         this.archive_photo_limit =
-                                            this.archive_photo_limit.saturating_add(120);
+                                            this.archive_photo_limit.saturating_add(48);
                                         cx.notify();
                                     });
                                 })
@@ -1239,8 +1306,7 @@ impl InfoPanelView {
                 }
             }
             1 => {
-                let filt: Vec<&api::MediaFile> = media
-                    .files
+                let filt: Vec<&api::MediaFile> = files
                     .iter()
                     .filter(|f| q.is_empty() || crate::ui::sidebar::fold_vi_search(&f.title).contains(&q))
                     .collect();
@@ -1252,7 +1318,8 @@ impl InfoPanelView {
                             .child(t(lang, "Không có tệp phù hợp", "No matching files")),
                     );
                 } else {
-                    for (i, f) in filt.iter().enumerate() {
+                    let vis_limit = self.archive_file_limit.max(50);
+                    for (i, f) in filt.iter().take(vis_limit).enumerate() {
                         body = body.child(self.render_file_row(
                             i,
                             f,
@@ -1261,6 +1328,42 @@ impl InfoPanelView {
                             lang,
                             pal,
                         ));
+                    }
+                    if filt.len() > vis_limit {
+                        let remaining = filt.len() - vis_limit;
+                        let view_more = cx.entity().clone();
+                        let lbl = if lang.is_en() {
+                            format!("Load more (+50) · {remaining} left")
+                        } else {
+                            format!("Xem thêm (+50) · Còn {remaining} tệp")
+                        };
+                        body = body.child(
+                            div()
+                                .id("info-arch-load-more-files")
+                                .w_full()
+                                .mt(px(4.0))
+                                .py(px(8.0))
+                                .rounded(px(9.0))
+                                .bg(pal.surface2)
+                                .border_1()
+                                .border_color(pal.border)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(pal.accent_fg)
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(pal.surface3))
+                                .on_click(move |_, _, cx| {
+                                    view_more.update(cx, |this, cx| {
+                                        this.archive_file_limit =
+                                            this.archive_file_limit.saturating_add(50);
+                                        cx.notify();
+                                    });
+                                })
+                                .child(lbl),
+                        );
                     }
                 }
             }
@@ -1282,8 +1385,45 @@ impl InfoPanelView {
                             .child(t(lang, "Không có liên kết phù hợp", "No matching links")),
                     );
                 } else {
-                    for (i, l) in filt.iter().enumerate() {
+                    let vis_limit = self.archive_link_limit.max(50);
+                    for (i, l) in filt.iter().take(vis_limit).enumerate() {
                         body = body.child(self.render_link_row(i, l, lang, pal, cx));
+                    }
+                    if filt.len() > vis_limit {
+                        let remaining = filt.len() - vis_limit;
+                        let view_more = cx.entity().clone();
+                        let lbl = if lang.is_en() {
+                            format!("Load more (+50) · {remaining} left")
+                        } else {
+                            format!("Xem thêm (+50) · Còn {remaining} liên kết")
+                        };
+                        body = body.child(
+                            div()
+                                .id("info-arch-load-more-links")
+                                .w_full()
+                                .mt(px(4.0))
+                                .py(px(8.0))
+                                .rounded(px(9.0))
+                                .bg(pal.surface2)
+                                .border_1()
+                                .border_color(pal.border)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(pal.accent_fg)
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(pal.surface3))
+                                .on_click(move |_, _, cx| {
+                                    view_more.update(cx, |this, cx| {
+                                        this.archive_link_limit =
+                                            this.archive_link_limit.saturating_add(50);
+                                        cx.notify();
+                                    });
+                                })
+                                .child(lbl),
+                        );
                     }
                 }
             }
@@ -1300,26 +1440,50 @@ impl InfoPanelView {
             .flex_col()
             .child(header)
             .child(tabs_row)
-            .child(body)
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .w_full()
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .child(body)
+                    .child(vertical_scrollbar_auto(
+                        "info-arch-scrollbar",
+                        &self.arch_scroll,
+                        pal,
+                    )),
+            )
             .into_any_element()
     }
 }
 
 impl Render for InfoPanelView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let cur_archive_tab = self.archive_tab;
+        let photo_slice_limit = if cur_archive_tab == Some(0) {
+            self.archive_photo_limit.max(48)
+        } else {
+            6
+        };
         let (
             show_info,
             lang,
             pal,
             tid,
             thread,
-            media,
+            photos,
+            photos_total,
+            files,
+            files_total,
             group,
+            group_member_count,
             pinned,
             reminders,
             todos,
             todo_loading,
-            messages,
             info_tab,
             poll_cache,
             saved_files,
@@ -1327,6 +1491,7 @@ impl Render for InfoPanelView {
             is_leader,
             is_admin,
             my_uid,
+            messages_rev,
         ) = {
             let s = self.store.read(cx);
             if !s.show_info {
@@ -1335,6 +1500,16 @@ impl Render for InfoPanelView {
             let Some(tid) = s.active.clone() else {
                 return div().into_any_element();
             };
+            let links_key = (
+                tid.clone(),
+                s.media.links.len(),
+                s.messages.len(),
+                s.messages_rev,
+            );
+            if self.cached_links_key != links_key {
+                self.cached_links = collect_all_links(&s.media, &s.messages);
+                self.cached_links_key = links_key;
+            }
             let thread = s
                 .threads
                 .iter()
@@ -1346,19 +1521,49 @@ impl Render for InfoPanelView {
             } else {
                 (false, false)
             };
+            let photos_total = s.media.photos.len();
+            let photos: Vec<api::MediaPhoto> = s
+                .media
+                .photos
+                .iter()
+                .take(photo_slice_limit)
+                .cloned()
+                .collect();
+            let files_total = s.media.files.len();
+            let files: Vec<api::MediaFile> = if cur_archive_tab == Some(1) {
+                s.media.files.clone()
+            } else {
+                s.media.files.iter().take(3).cloned().collect()
+            };
+            let group_member_count = s.group_info.members.len();
+            let group = api::GroupInfo {
+                id: s.group_info.id.clone(),
+                name: s.group_info.name.clone(),
+                avatar: s.group_info.avatar.clone(),
+                desc: s.group_info.desc.clone(),
+                total: s.group_info.total,
+                creator_id: s.group_info.creator_id.clone(),
+                admin_ids: s.group_info.admin_ids.clone(),
+                settings: s.group_info.settings.clone(),
+                member_avatars: s.group_info.member_avatars.clone(),
+                members: Vec::new(),
+            };
             (
                 s.show_info,
                 s.lang(),
                 palette(&s.shell_settings.theme),
                 tid,
                 thread,
-                s.media.clone(),
-                s.group_info.clone(),
+                photos,
+                photos_total,
+                files,
+                files_total,
+                group,
+                group_member_count,
                 s.pinned.clone(),
                 s.reminders.clone(),
                 s.todos.clone(),
                 s.todo_loading,
-                s.messages.clone(),
                 s.info_tab,
                 s.poll_cache.clone(),
                 s.saved_files.clone(),
@@ -1366,6 +1571,15 @@ impl Render for InfoPanelView {
                 is_leader,
                 is_admin,
                 current_uid(s),
+                {
+                    let mut poll_msgs = 0u64;
+                    for m in &s.messages {
+                        if m.kind.contains("poll") || m.raw.contains("\"poll_id\"") {
+                            poll_msgs = poll_msgs.saturating_add(1);
+                        }
+                    }
+                    (poll_msgs << 16) ^ (s.poll_cache.len() as u64)
+                },
             )
         };
 
@@ -1375,13 +1589,18 @@ impl Render for InfoPanelView {
 
         self.sync_placeholders(lang, window, cx);
         self.fetch_auto_delete_if_needed(&tid, cx);
-
-        let all_links = collect_all_links(&media, &messages);
+        if thread.group {
+            self.fetch_polls_if_needed(&tid, messages_rev, cx);
+        }
 
         if let Some(atab) = self.archive_tab {
+            let all_links = self.cached_links.clone();
             return self.render_archive_view(
                 atab,
-                &media,
+                &photos,
+                photos_total,
+                &files,
+                files_total,
                 &all_links,
                 &saved_files,
                 &downloading_files,
@@ -1391,6 +1610,8 @@ impl Render for InfoPanelView {
             );
         }
 
+        let all_links = &self.cached_links;
+
         let is_group = thread.group;
         let is_oa = thread.oa;
         let is_cloud = thread.cloud;
@@ -1399,7 +1620,7 @@ impl Render for InfoPanelView {
             group
                 .total
                 .max(thread.member)
-                .max(group.members.len() as i64)
+                .max(group_member_count as i64)
         } else {
             thread.member
         };
@@ -1910,7 +2131,9 @@ impl Render for InfoPanelView {
             .id("info-body-scroll")
             .flex_1()
             .min_h(px(0.0))
+            .w_full()
             .overflow_y_scroll()
+            .track_scroll(&self.body_scroll)
             .px(px(12.0))
             .py(px(10.0))
             .flex()
@@ -2175,7 +2398,7 @@ impl Render for InfoPanelView {
                 ));
 
             if !is_closed("media") {
-                if media.photos.is_empty() {
+                if photos_total == 0 {
                     sec_media = sec_media.child(
                         div()
                             .text_size(px(11.5))
@@ -2189,7 +2412,7 @@ impl Render for InfoPanelView {
                 } else {
                     let view_all_ph = cx.entity().clone();
                     sec_media = sec_media
-                        .child(self.render_photo_grid_3col(&media.photos, 6, pal, cx))
+                        .child(self.render_photo_grid_3col(&photos, 6, pal, cx))
                         .child(
                             div()
                                 .id("info-see-all-ph")
@@ -2211,11 +2434,11 @@ impl Render for InfoPanelView {
                                         cx.notify();
                                     });
                                 })
-                                .child(if media.photos.len() > 6 {
+                                .child(if photos_total > 6 {
                                     format!(
                                         "{} ({})",
                                         t(lang, "Xem tất cả", "View all"),
-                                        media.photos.len()
+                                        photos_total
                                     )
                                 } else {
                                     t(lang, "Xem tất cả", "View all").to_string()
@@ -2244,7 +2467,7 @@ impl Render for InfoPanelView {
                 ));
 
             if !is_closed("files") {
-                if media.files.is_empty() {
+                if files_total == 0 {
                     sec_files = sec_files.child(
                         div()
                             .text_size(px(11.5))
@@ -2256,7 +2479,7 @@ impl Render for InfoPanelView {
                             )),
                     );
                 } else {
-                    for (i, f) in media.files.iter().take(3).enumerate() {
+                    for (i, f) in files.iter().take(3).enumerate() {
                         sec_files = sec_files.child(self.render_file_row(
                             i,
                             f,
@@ -2288,11 +2511,11 @@ impl Render for InfoPanelView {
                                     cx.notify();
                                 });
                             })
-                            .child(if media.files.len() > 3 {
+                            .child(if files_total > 3 {
                                 format!(
                                     "{} ({})",
                                     t(lang, "Xem tất cả", "View all"),
-                                    media.files.len()
+                                    files_total
                                 )
                             } else {
                                 t(lang, "Xem tất cả", "View all").to_string()
@@ -2441,8 +2664,8 @@ impl Render for InfoPanelView {
                                                     sender: p_ctx.sender.clone(),
                                                     title: p_ctx.title.clone(),
                                                 },
-                                                x: f32::from(ev.position.x) as f64,
-                                                y: f32::from(ev.position.y) as f64,
+                                                x: logical(ev.position.x) as f64,
+                                                y: logical(ev.position.y) as f64,
                                             });
                                             cx.notify();
                                         });
@@ -2538,12 +2761,12 @@ impl Render for InfoPanelView {
             body = body.child(pin_sec);
         }
 
-        // 6) BÌNH CHỌN (Group only)
+        // 6) BÌNH CHỌN (Group only) — đọc từ cache nạp nền, không bao giờ chặn luồng UI bằng SQLite.
         if is_group {
-            let raw_polls = api::polls_for_thread(&tid);
             let mut need_hyd = Vec::new();
-            let polls: Vec<(api::PollInfo, i64)> = raw_polls
-                .into_iter()
+            let polls: Vec<(api::PollInfo, i64)> = self
+                .cached_polls
+                .iter()
                 .map(|e| {
                     let p = if let Some(cached) = poll_cache.get(&e.poll.poll_id) {
                         let mut merged = cached.clone();
@@ -2561,7 +2784,7 @@ impl Render for InfoPanelView {
                         {
                             need_hyd.push(e.poll.poll_id);
                         }
-                        e.poll
+                        e.poll.clone()
                     };
                     (p, e.ts)
                 })
@@ -2695,8 +2918,8 @@ impl Render for InfoPanelView {
                                                     poll: p_ctx.clone(),
                                                     ts: ts_v,
                                                 },
-                                                x: f32::from(ev.position.x) as f64,
-                                                y: f32::from(ev.position.y) as f64,
+                                                x: logical(ev.position.x) as f64,
+                                                y: logical(ev.position.y) as f64,
                                             });
                                             cx.notify();
                                         });
@@ -2853,8 +3076,8 @@ impl Render for InfoPanelView {
                                                     ts: r_ctx.ts,
                                                     creator: creator_ctx.clone(),
                                                 },
-                                                x: f32::from(ev.position.x) as f64,
-                                                y: f32::from(ev.position.y) as f64,
+                                                x: logical(ev.position.x) as f64,
+                                                y: logical(ev.position.y) as f64,
                                             });
                                             cx.notify();
                                         });
@@ -3450,7 +3673,7 @@ impl Render for InfoPanelView {
             body = body.child(danger);
         }
 
-        let live_vw = f32::from(window.viewport_size().width);
+        let live_vw = logical(window.viewport_size().width);
         let is_overlay = live_vw > 100.0 && live_vw < 1160.0;
         let info_w = if is_overlay {
             (live_vw - 64.0 - 44.0).clamp(260.0, 312.0)
@@ -3474,7 +3697,22 @@ impl Render for InfoPanelView {
             .child(top_header)
             .child(identity)
             .child(quick_row)
-            .child(body)
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .w_full()
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .child(body)
+                    .child(vertical_scrollbar_auto(
+                        "info-body-scrollbar",
+                        &self.body_scroll,
+                        pal,
+                    )),
+            )
             .into_any_element()
     }
 }
@@ -4066,8 +4304,8 @@ pub fn render_person_card(
     }
 
     let vp = window.viewport_size();
-    let max_card_w = (f32::from(vp.width) - 32.0).max(280.0);
-    let max_card_h = (f32::from(vp.height) - 48.0).max(280.0);
+    let max_card_w = (logical(vp.width) - 32.0).max(280.0);
+    let max_card_h = (logical(vp.height) - 48.0).max(280.0);
 
     // Hàng tên / tên gợi nhớ: chiều cao cố định `34px` ở cả 2 trạng thái View & Inline Edit
     // (0px layout shift, nút sửa đặt ngay trên trường tên, Enter lưu / Esc huỷ, fade 150ms ease-out).
@@ -5138,6 +5376,7 @@ pub fn render_group_card(
         is_leader,
         is_admin,
         my_uid,
+        group_member_count,
     ) = {
         let s = store.read(cx);
         let thread = s.active_thread().cloned().unwrap_or_default();
@@ -5152,17 +5391,49 @@ pub fn render_group_card(
         } else {
             (false, false)
         };
+        let group_member_count = s.group_info.members.len();
+        let group = api::GroupInfo {
+            id: s.group_info.id.clone(),
+            name: s.group_info.name.clone(),
+            avatar: s.group_info.avatar.clone(),
+            desc: s.group_info.desc.clone(),
+            total: s.group_info.total,
+            creator_id: s.group_info.creator_id.clone(),
+            admin_ids: s.group_info.admin_ids.clone(),
+            settings: s.group_info.settings.clone(),
+            member_avatars: s.group_info.member_avatars.clone(),
+            members: {
+                let mut v: Vec<api::GroupMember> = if s.group_popup_members {
+                    s.group_info.members.clone()
+                } else {
+                    s.group_info.members.iter().take(5).cloned().collect()
+                };
+                // Bản sao chỉ để hiển thị.
+                for m in &mut v {
+                    if let Some(al) = s.alias_of(&m.uid, &m.global) {
+                        m.name = al.to_string();
+                    }
+                }
+                v
+            },
+        };
+        let media = api::Media {
+            photos: s.media.photos.iter().take(4).cloned().collect(),
+            files: Vec::new(),
+            links: Vec::new(),
+        };
         (
             s.lang(),
             palette(&s.shell_settings.theme),
             thread,
-            s.group_info.clone(),
-            s.media.clone(),
+            group,
+            media,
             s.group_popup_settings,
             s.group_popup_members,
             is_leader,
             is_admin,
             current_uid(s),
+            group_member_count,
         )
     };
 
@@ -5186,7 +5457,7 @@ pub fn render_group_card(
         group
             .total
             .max(thread.member)
-            .max(group.members.len() as i64)
+            .max(group_member_count as i64)
     } else {
         thread.member
     };
@@ -5597,11 +5868,15 @@ pub fn render_group_card(
             );
 
         let vp_m = window.viewport_size();
-        let mem_max_h = (f32::from(vp_m.height) - 130.0).max(200.0);
+        let has_hidden_banner = total > members.len() as i64;
+        // Trừ thêm padding p(14) (+28px) và banner thành viên công khai (~48px) để không cắt đáy trên cửa sổ thấp.
+        let extra_chrome_h = 28.0 + if has_hidden_banner { 48.0 } else { 0.0 };
+        let mem_max_h = (logical(vp_m.height) - 130.0 - extra_chrome_h).max(160.0);
+        let mem_list_h = ((members.len() as f32) * 52.0 + 4.0).min(mem_max_h);
         let mut mlist = div()
             .id("gc-mem-scroll")
-            .max_h(px(mem_max_h))
-            .overflow_y_scroll()
+            .flex_1()
+            .min_h_0()
             .p(px(14.0))
             .flex()
             .flex_col()
@@ -5652,97 +5927,131 @@ pub fn render_group_card(
                         }),
                 );
             }
-            for (mi, mem) in members.iter().enumerate() {
-                let is_owner_m = !group.creator_id.is_empty() && mem.uid == group.creator_id;
-                let is_adm_m = mem.admin || group.admin_ids.iter().any(|id| id == &mem.uid);
-                let can_kick =
-                    is_admin && !mem.uid.is_empty() && mem.uid != my_uid && !is_owner_m && !is_adm_m;
+            let mem_count = members.len();
+            let members_rc = std::rc::Rc::new(members);
+            let creator_id = group.creator_id.clone();
+            let admin_ids: HashSet<String> = group.admin_ids.iter().cloned().collect();
+            let store_m = store.clone();
+            let gid_m = gid.clone();
+            let my_uid_m = my_uid.clone();
 
-                let display_name = if !api::looks_unresolved_uid_name(&mem.name, &mem.uid) {
-                    mem.name.clone()
-                } else {
-                    t(lang, "Thành viên Zalo", "Zalo Member").to_string()
-                };
-                let st_p = store.clone();
-                let mut mem_c = mem.clone();
-                if api::looks_unresolved_uid_name(&mem_c.name, &mem_c.uid) {
-                    mem_c.name = display_name.clone();
-                }
-                let st_k = store.clone();
-                let gid_k = gid.clone();
-                let muid_k = mem.uid.clone();
-                let mname_k = display_name.clone();
+            let vlist = gpui::uniform_list(
+                "gc-mem-uniform-list",
+                mem_count,
+                move |range, _window, cx| {
+                    let mut out = Vec::with_capacity(range.len());
+                    for mi in range {
+                        let Some(mem) = members_rc.get(mi) else {
+                            continue;
+                        };
+                        let is_owner_m = !creator_id.is_empty() && mem.uid == creator_id;
+                        let is_adm_m = mem.admin || admin_ids.contains(&mem.uid);
+                        let can_kick = is_admin
+                            && !mem.uid.is_empty()
+                            && mem.uid != my_uid_m
+                            && !is_owner_m
+                            && !is_adm_m;
 
-                let mut row = div()
-                    .id(SharedString::from(format!("gc-mfull-{mi}")))
-                    .w_full()
-                    .px(px(9.0))
-                    .py(px(7.0))
-                    .rounded(px(9.0))
-                    .bg(pal.surface2)
-                    .flex()
-                    .items_center()
-                    .gap(px(9.0))
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(pal.surface3))
-                    .on_click(move |_, _, cx| {
-                        close_popup(&st_p, cx);
-                        social_actions::open_person_card(st_p.clone(), mem_c.clone(), cx);
-                    })
-                    .child(render_avatar(
-                        store, &mem.avatar, &display_name, 32.0, false, pal, cx,
-                    ))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .text_size(px(13.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(pal.text)
-                            .truncate()
-                            .child(display_name),
-                    );
+                        let display_name = if !api::looks_unresolved_uid_name(&mem.name, &mem.uid) {
+                            mem.name.clone()
+                        } else {
+                            t(lang, "Thành viên Zalo", "Zalo Member").to_string()
+                        };
+                        let st_p = store_m.clone();
+                        let mut mem_c = mem.clone();
+                        if api::looks_unresolved_uid_name(&mem_c.name, &mem_c.uid) {
+                            mem_c.name = display_name.clone();
+                        }
+                        let st_k = store_m.clone();
+                        let gid_k = gid_m.clone();
+                        let muid_k = mem.uid.clone();
+                        let mname_k = display_name.clone();
 
-                if is_owner_m {
-                    row = row.child(pill_badge(
-                        t(lang, "Trưởng nhóm", "Owner"),
-                        pal.accent_soft,
-                        pal.accent_fg,
-                    ));
-                } else if is_adm_m {
-                    row = row.child(pill_badge(
-                        t(lang, "Phó nhóm", "Admin"),
-                        pal.accent_soft,
-                        pal.accent_fg,
-                    ));
-                }
-                if can_kick {
-                    row = row.child(
-                        div()
-                            .id(SharedString::from(format!("gc-mkick-{mi}")))
-                            .size(px(24.0))
-                            .rounded(px(6.0))
+                        let mut row = div()
+                            .id(SharedString::from(format!("gc-mfull-{mi}")))
+                            .w_full()
+                            .h(px(46.0))
+                            .px(px(9.0))
+                            .rounded(px(9.0))
+                            .bg(pal.surface2)
                             .flex()
                             .items_center()
-                            .justify_center()
+                            .gap(px(9.0))
                             .cursor_pointer()
-                            .hover(|s| s.bg(hexa(0xf05d67, 0.18)))
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .hover(move |s| s.bg(pal.surface3))
                             .on_click(move |_, _, cx| {
-                                cx.stop_propagation();
-                                social_actions::group_kick_member_now(
-                                    st_k.clone(),
-                                    gid_k.clone(),
-                                    muid_k.clone(),
-                                    mname_k.clone(),
-                                    cx,
-                                );
+                                close_popup(&st_p, cx);
+                                social_actions::open_person_card(st_p.clone(), mem_c.clone(), cx);
                             })
-                            .child(icon(IconKind::Close, 12.0, pal.danger)),
-                    );
-                }
-                mlist = mlist.child(row);
-            }
+                            .child(render_avatar(
+                                &store_m,
+                                &mem.avatar,
+                                &display_name,
+                                32.0,
+                                false,
+                                pal,
+                                cx,
+                            ))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .text_size(px(13.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(pal.text)
+                                    .truncate()
+                                    .child(display_name),
+                            );
+
+                        if is_owner_m {
+                            row = row.child(pill_badge(
+                                t(lang, "Trưởng nhóm", "Owner"),
+                                pal.accent_soft,
+                                pal.accent_fg,
+                            ));
+                        } else if is_adm_m {
+                            row = row.child(pill_badge(
+                                t(lang, "Phó nhóm", "Admin"),
+                                pal.accent_soft,
+                                pal.accent_fg,
+                            ));
+                        }
+                        if can_kick {
+                            row = row.child(
+                                div()
+                                    .id(SharedString::from(format!("gc-mkick-{mi}")))
+                                    .size(px(24.0))
+                                    .rounded(px(6.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(hexa(0xf05d67, 0.18)))
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation()
+                                    })
+                                    .on_click(move |_, _, cx| {
+                                        cx.stop_propagation();
+                                        social_actions::group_kick_member_now(
+                                            st_k.clone(),
+                                            gid_k.clone(),
+                                            muid_k.clone(),
+                                            mname_k.clone(),
+                                            cx,
+                                        );
+                                    })
+                                    .child(icon(IconKind::Close, 12.0, pal.danger)),
+                            );
+                        }
+                        out.push(div().w_full().h(px(52.0)).pb(px(6.0)).child(row));
+                    }
+                    out
+                },
+            )
+            .w_full()
+            .h(px(mem_list_h));
+
+            mlist = mlist.child(vlist);
         }
 
         div()
@@ -6288,7 +6597,7 @@ pub fn render_group_card(
             .into_any_element();
 
         let vp_g = window.viewport_size();
-        let gc_scroll_max = (f32::from(vp_g.height) - 48.0).max(240.0);
+        let gc_scroll_max = (logical(vp_g.height) - 48.0).max(240.0);
         let st_set_top = st_set.clone();
         let mut body = div()
             .px(px(18.0))
@@ -6577,8 +6886,8 @@ pub fn render_group_card(
     };
 
     let vp_gc = window.viewport_size();
-    let max_gc_w = (f32::from(vp_gc.width) - 32.0).max(280.0);
-    let max_gc_h = (f32::from(vp_gc.height) - 48.0).max(280.0);
+    let max_gc_w = (logical(vp_gc.width) - 32.0).max(280.0);
+    let max_gc_h = (logical(vp_gc.height) - 48.0).max(280.0);
     let card = div()
         .w(px(390.0_f32.min(max_gc_w)))
         .max_w(px(max_gc_w))

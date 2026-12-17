@@ -648,6 +648,9 @@ impl CpalCapture {
             eprintln!("[audio] cpal input stream.play() failed: {e}");
             return None;
         }
+        eprintln!(
+            "[audio] cpal input opened (fmt={fmt:?}, rate={src_rate}, ch={channels})"
+        );
         Some(Self {
             _stream: stream,
             rx,

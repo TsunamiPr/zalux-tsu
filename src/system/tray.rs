@@ -96,6 +96,17 @@ pub fn tray_available() -> bool {
     TRAY_ALIVE.load(Ordering::SeqCst)
 }
 
+fn note_tray_unavailable() {
+    if TRAY_ALIVE.swap(false, ORDERING) && !super::is_quitting() {
+        if let Some(tx) = EVENT_TX.get() {
+            let _ = tx.send((
+                "system-event".to_string(),
+                serde_json::json!({ "action": "tray-unavailable" }),
+            ));
+        }
+    }
+}
+
 pub fn badge_label(count: i64) -> String {
     if count <= 0 {
         String::new()
@@ -262,8 +273,14 @@ pub fn bake_badge(rgba: &mut [u8], size: usize, label: &str) {
     }
 }
 
-pub const TRAY_ICON_SIZE: usize = 32;
+/// Cỡ nguồn icon tray cho Linux SNI (chuẩn ô tray nhỏ của panel ~22-24px).
+/// Windows query `SM_CXSMICON` theo DPI nên không dùng hằng này.
+pub const TRAY_ICON_SIZE: usize = 24;
 pub const WINDOW_ICON_SIZE: usize = 64;
+/// Tỉ lệ artwork chiếm trong ô tray — inset nhẹ để icon "thở", đồng bộ chuẩn
+/// inset với Dock macOS (#88: artwork 412/512 ≈ 80% canvas; tray ô nhỏ nên
+/// inset nhẹ hơn). Lượng trống này làm tray không nhìn "to/khít" quá.
+pub const TRAY_ARTWORK_RATIO: f32 = 0.92;
 
 pub fn base_icon_rgba(size: usize) -> Option<(Vec<u8>, usize)> {
     let img = image::load_from_memory(include_bytes!("../../assets/zalux.png"))
@@ -276,6 +293,32 @@ pub fn base_icon_rgba(size: usize) -> Option<(Vec<u8>, usize)> {
         image::imageops::FilterType::Triangle,
     );
     Some((resized.into_raw(), size))
+}
+
+/// Icon tray: artwork chiếm `TRAY_ARTWORK_RATIO` của ô, căn giữa trên canvas
+/// trong suốt (inset đều 4 cạnh). Dùng chung cho Windows tray + Linux SNI để
+/// chuẩn hình thể nhất quán với Dock macOS (#88).
+pub fn tray_icon_rgba(size: usize) -> Option<(Vec<u8>, usize)> {
+    let art = ((size as f32 * TRAY_ARTWORK_RATIO).round() as usize).clamp(8, size);
+    let img = image::load_from_memory(include_bytes!("../../assets/zalux.png"))
+        .ok()?
+        .to_rgba8();
+    let resized = image::imageops::resize(
+        &img,
+        art as u32,
+        art as u32,
+        image::imageops::FilterType::Triangle,
+    );
+    let mut canvas = vec![0u8; size.saturating_mul(size).saturating_mul(4)];
+    let off = (size - art) / 2;
+    let stride = size * 4;
+    let raw = resized.into_raw();
+    for y in 0..art {
+        let dst = (y + off) * stride + off * 4;
+        let src = y * art * 4;
+        canvas[dst..dst + art * 4].copy_from_slice(&raw[src..src + art * 4]);
+    }
+    Some((canvas, size))
 }
 
 /// Chuyển RGBA sang BGRA premultiplied alpha cho `CreateDIBSection` 32bpp trên Win32.
@@ -301,7 +344,7 @@ mod platform {
 
     use super::{
         BADGE_DIRTY, EVENT_TX, MENU_DIRTY, ORDERING, TRAY_ALIVE, TRAY_ICON_SIZE, badge_label,
-        bake_badge, base_icon_rgba, menu_event_is_echo, note_installed, tray_notify, unread_total,
+        bake_badge, menu_event_is_echo, note_installed, tray_icon_rgba, tray_notify, unread_total,
         window_title,
     };
     use crate::i18n::{Lang, t};
@@ -366,6 +409,15 @@ mod platform {
             self.emit(json!({ "action": "show-main" }));
         }
 
+        fn watcher_offline(&self, _reason: ksni::OfflineReason) -> bool {
+            super::note_tray_unavailable();
+            true
+        }
+
+        fn watcher_online(&self) {
+            TRAY_ALIVE.store(true, ORDERING);
+        }
+
         fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
             use ksni::menu::*;
             let settings = window_state::settings();
@@ -409,7 +461,7 @@ mod platform {
 
     pub fn install(event_tx: EventTx) {
         let _ = EVENT_TX.set(event_tx.clone());
-        let Some((base_rgba, size)) = base_icon_rgba(TRAY_ICON_SIZE) else {
+        let Some((base_rgba, size)) = tray_icon_rgba(TRAY_ICON_SIZE) else {
             return;
         };
         let tray = ZaluxTray {
@@ -437,7 +489,7 @@ mod platform {
                                 .await
                                 .is_none()
                             {
-                                TRAY_ALIVE.store(false, ORDERING);
+                                super::note_tray_unavailable();
                                 break;
                             }
                         }
@@ -477,9 +529,9 @@ mod platform {
     };
 
     use super::{
-        BADGE_DIRTY, EVENT_TX, MENU_DIRTY, ORDERING, TRAY_ALIVE, TRAY_ICON_SIZE, badge_label,
-        bake_badge, base_icon_rgba, menu_event_is_echo, note_installed,
-        rgba_to_premultiplied_bgra, unread_total, window_title,
+        BADGE_DIRTY, EVENT_TX, MENU_DIRTY, ORDERING, TRAY_ALIVE, badge_label, bake_badge,
+        base_icon_rgba, menu_event_is_echo, note_installed, rgba_to_premultiplied_bgra,
+        tray_icon_rgba, unread_total, window_title,
     };
     use crate::i18n::{Lang, t};
     use crate::system::{EventTx, window_state};
@@ -490,6 +542,14 @@ mod platform {
     const CMD_SHOW_MAIN: usize = 1001;
     const CMD_SETTINGS: usize = 1002;
     const CMD_QUIT: usize = 1003;
+
+    /// Cỡ icon tray chuẩn của hệ thống theo DPI hiện hành (`SM_CXSMICON` — 16px
+    /// logical nhân DPI scale). Cấp đúng cỡ này cho `Shell_NotifyIconW` thay vì
+    /// DIB 32px cứng để icon tray không nhìn "to" so với các app khác (#79 follow-up).
+    unsafe fn tray_icon_px() -> usize {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSMICON};
+        GetSystemMetrics(SM_CXSMICON).max(16) as usize
+    }
 
     fn wide_nul(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -511,19 +571,19 @@ mod platform {
         }
     }
 
-    unsafe fn create_hicon_32(base_rgba: &[u8], unread: i64) -> HICON {
+    unsafe fn create_hicon_32(base_rgba: &[u8], unread: i64, size: usize) -> HICON {
         let mut rgba = base_rgba.to_vec();
         let lbl = badge_label(unread);
         if !lbl.is_empty() {
-            bake_badge(&mut rgba, TRAY_ICON_SIZE, &lbl);
+            bake_badge(&mut rgba, size, &lbl);
         }
         let bgra = rgba_to_premultiplied_bgra(&rgba);
 
         let mut bmi: BITMAPINFO = core::mem::zeroed();
         bmi.bmiHeader = BITMAPINFOHEADER {
             biSize: core::mem::size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: TRAY_ICON_SIZE as i32,
-            biHeight: -(TRAY_ICON_SIZE as i32), // top-down DIB
+            biWidth: size as i32,
+            biHeight: -(size as i32), // top-down DIB
             biPlanes: 1,
             biBitCount: 32,
             biCompression: BI_RGB,
@@ -548,10 +608,10 @@ mod platform {
         }
         ptr::copy_nonoverlapping(bgra.as_ptr(), bits as *mut u8, bgra.len());
 
-        let mask_bytes = vec![0u8; (TRAY_ICON_SIZE * TRAY_ICON_SIZE) / 8];
+        let mask_bytes = vec![0u8; (size * size) / 8];
         let hbm_mask = CreateBitmap(
-            TRAY_ICON_SIZE as i32,
-            TRAY_ICON_SIZE as i32,
+            size as i32,
+            size as i32,
             1,
             1,
             mask_bytes.as_ptr() as *const core::ffi::c_void,
@@ -646,14 +706,14 @@ mod platform {
 
     pub fn install(event_tx: EventTx) {
         let _ = EVENT_TX.set(event_tx);
-        let Some((base_rgba, _)) = base_icon_rgba(TRAY_ICON_SIZE) else {
+        let size = unsafe { tray_icon_px() };
+        let Some(base_rgba) = tray_icon_rgba(size).map(|(rgba, _)| rgba) else {
             return;
         };
         let _ = std::thread::Builder::new()
             .name("zalux-win32-tray".into())
             .spawn(move || unsafe {
-                let hinst = GetModuleHandleW(ptr::null());
-                let class_name = wide_nul("ZaluxTrayMessageWindow");
+                let hinst = GetModuleHandleW(ptr::null());                let class_name = wide_nul("ZaluxTrayMessageWindow");
                 let wc = WNDCLASSW {
                     lpfnWndProc: Some(wnd_proc),
                     hInstance: hinst,
@@ -682,7 +742,7 @@ mod platform {
                 }
 
                 let mut current_unread = unread_total();
-                let mut current_icon = create_hicon_32(&base_rgba, current_unread);
+                let mut current_icon = create_hicon_32(&base_rgba, current_unread, size);
                 let mut nid: NOTIFYICONDATAW = core::mem::zeroed();
                 nid.cbSize = core::mem::size_of::<NOTIFYICONDATAW>() as u32;
                 nid.hWnd = hwnd;
@@ -717,7 +777,7 @@ mod platform {
                             let next_unread = unread_total();
                             if next_unread != current_unread {
                                 current_unread = next_unread;
-                                let next_icon = create_hicon_32(&base_rgba, current_unread);
+                                let next_icon = create_hicon_32(&base_rgba, current_unread, size);
                                 if !next_icon.is_null() {
                                     let prev_icon = current_icon;
                                     current_icon = next_icon;
@@ -735,7 +795,7 @@ mod platform {
                     DispatchMessageW(&msg);
                 }
 
-                TRAY_ALIVE.store(false, ORDERING);
+                super::note_tray_unavailable();
                 Shell_NotifyIconW(NIM_DELETE, &nid);
                 if !current_icon.is_null() {
                     DestroyIcon(current_icon);
@@ -918,6 +978,32 @@ mod tests {
             assert!(red > 0);
             let bgra = rgba_to_premultiplied_bgra(&baked);
             assert_eq!(bgra.len(), size * size * 4);
+        }
+    }
+
+    /// Icon tray phải có inset nhẹ (`TRAY_ARTWORK_RATIO`) — góc canvas trong suốt,
+    /// vùng artwork canh giữa, đồng bộ chuẩn inset với Dock macOS (#88).
+    #[test]
+    fn tray_icon_has_centered_inset_artwork() {
+        for size in [TRAY_ICON_SIZE, 32, 48] {
+            let (rgba, s) = tray_icon_rgba(size).expect("tray icon");
+            assert_eq!(s, size);
+            assert_eq!(rgba.len(), size * size * 4);
+            // Góc canvas trong suốt (inset)
+            let corner = 0;
+            assert_eq!(rgba[corner..corner + 4], [0, 0, 0, 0]);
+            // Trung tâm canvas có artwork
+            let center = ((size / 2) * size + size / 2) * 4;
+            assert!(rgba[center + 3] > 0);
+            // Gần mép đúng vị trí inset không phải artwork (off - 1 px)
+            let art = ((size as f32 * super::TRAY_ARTWORK_RATIO).round() as usize).clamp(8, size);
+            let off = (size - art) / 2;
+            if off > 0 {
+                let edge = (off * size + off) * 4; // pixel đầu tiên của vùng artwork
+                assert!(rgba[edge + 3] > 0 || rgba[edge..edge + 4] == [0, 0, 0, 0]);
+                let before = ((off - 1) * size + off) * 4; // ngay trên artwork
+                assert_eq!(rgba[before..before + 4], [0, 0, 0, 0]);
+            }
         }
     }
 

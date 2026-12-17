@@ -8,9 +8,10 @@
 use std::collections::HashSet;
 
 use gpui::prelude::*;
+use crate::ui::zoom::{logical, px};
 use gpui::{
     AnyElement, AsyncApp, Context, ElementId, Entity, FontWeight, MouseButton, Render,
-    SharedString, Subscription, Window, div, px,
+    SharedString, Subscription, Window, div,
 };
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::tooltip::Tooltip;
@@ -74,7 +75,7 @@ impl StorageModalView {
     }
 
     fn reload_summary(&mut self, cx: &mut Context<Self>) {
-        if self.loading || self.scanning_deep {
+        if self.loading || (self.scanning_deep && self.summary.is_some()) {
             return;
         }
         self.scan_gen = self.scan_gen.wrapping_add(1);
@@ -479,8 +480,8 @@ impl Render for StorageModalView {
         }
 
         let vp = window.viewport_size();
-        let max_w = (f32::from(vp.width) - 28.0).clamp(360.0, 580.0);
-        let max_h = (f32::from(vp.height) - 48.0).clamp(440.0, 700.0);
+        let max_w = (logical(vp.width) - 28.0).clamp(360.0, 580.0);
+        let max_h = (logical(vp.height) - 48.0).clamp(440.0, 700.0);
 
         let effective_dl = window_state::effective_download_dir();
         let effective_dl_str = effective_dl.to_string_lossy().to_string();
@@ -498,6 +499,7 @@ impl Render for StorageModalView {
             .files_bytes
             .saturating_add(sum.thumbs_bytes)
             .saturating_add(sum.db_bytes)
+            .saturating_add(sum.wallpaper_bytes)
             .saturating_add(sum.legacy_bytes);
         let selected_bytes = self.selected_total_bytes();
         let selected_cnt = self.selected_item_count();
@@ -507,6 +509,7 @@ impl Render for StorageModalView {
         let files_pct = (sum.files_bytes as f64 / bar_total * 100.0) as f32;
         let thumbs_pct = (sum.thumbs_bytes as f64 / bar_total * 100.0) as f32;
         let db_pct = (sum.db_bytes as f64 / bar_total * 100.0) as f32;
+        let wallpaper_pct = (sum.wallpaper_bytes as f64 / bar_total * 100.0) as f32;
         let legacy_pct = (sum.legacy_bytes as f64 / bar_total * 100.0) as f32;
 
         let disk_used = sum.disk_total_bytes.saturating_sub(sum.disk_free_bytes);
@@ -519,6 +522,7 @@ impl Render for StorageModalView {
         let col_files = pal.accent;
         let col_thumbs = if pal.is_dark { hex(0xa78bfa) } else { hex(0x7c3aed) };
         let col_db = hex(0x64748b);
+        let col_wallpaper = hex(0x0d9488);
         let col_legacy = hex(0xd97706);
 
         // Header chuẩn với icon PieChart nổi bật + bo 2 góc trên khớp viền modal
@@ -620,13 +624,31 @@ impl Render for StorageModalView {
                             )
                             .child(
                                 div()
-                                    .text_size(px(21.0))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(pal.text)
-                                    .child(if self.loading && self.summary.is_none() {
-                                        t(lang, "Đang quét…", "Scanning…").to_string()
-                                    } else {
-                                        fmt_bytes_nonempty(app_used)
+                                    .flex()
+                                    .items_baseline()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(21.0))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(pal.text)
+                                            .child(if self.loading && self.summary.is_none() {
+                                                t(lang, "Đang quét…", "Scanning…").to_string()
+                                            } else {
+                                                fmt_bytes_nonempty(app_used)
+                                            }),
+                                    )
+                                    .when(self.scanning_deep && self.summary.is_some(), |el| {
+                                        el.child(
+                                            div()
+                                                .text_size(px(11.0))
+                                                .text_color(pal.muted)
+                                                .child(t(
+                                                    lang,
+                                                    "Đang quét cache…",
+                                                    "Scanning cache…",
+                                                )),
+                                        )
                                     }),
                             ),
                     )
@@ -723,6 +745,14 @@ impl Render for StorageModalView {
                                 .bg(col_legacy),
                         )
                     })
+                    .when(sum.wallpaper_bytes > 0, |el| {
+                        el.child(
+                            div()
+                                .h_full()
+                                .w(gpui::relative((wallpaper_pct / 100.0).max(0.02)))
+                                .bg(col_wallpaper),
+                        )
+                    })
                     .when(sum.db_bytes > 0, |el| {
                         el.child(
                             div()
@@ -765,6 +795,17 @@ impl Render for StorageModalView {
                                 "{}: {}",
                                 t(lang, "Tệp cũ chưa gán", "Uncategorized old files"),
                                 fmt_bytes_nonempty(sum.legacy_bytes)
+                            ),
+                            pal,
+                        ))
+                    })
+                    .when(sum.wallpaper_bytes > 0, |el| {
+                        el.child(legend_dot(
+                            col_wallpaper,
+                            format!(
+                                "{}: {}",
+                                t(lang, "Hình nền (giữ nguyên)", "Wallpapers (kept)"),
+                                fmt_bytes_nonempty(sum.wallpaper_bytes)
                             ),
                             pal,
                         ))

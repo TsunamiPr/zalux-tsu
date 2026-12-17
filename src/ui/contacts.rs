@@ -13,10 +13,12 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::prelude::*;
+use crate::ui::zoom::{logical, px};
 use gpui::{
     Animation, AnimationExt as _, AnyElement, App, BoxShadow, Context, ElementId, Entity,
-    FontWeight, ListAlignment, ListState, MouseButton, SharedString, Subscription, Window, div,
-    ease_out_quint, list, point, px,
+    FontWeight, ListAlignment, ListState, MouseButton, ScrollHandle, ScrollStrategy, SharedString,
+    Subscription, UniformListScrollHandle, Window, div, ease_out_quint, list, point,
+    uniform_list,
 };
 use gpui_component::Sizable as _;
 use gpui_component::input::{Input, InputEvent, InputState};
@@ -27,7 +29,7 @@ use crate::app::{AppStore, call_actions, social_actions, spawn_bg};
 use crate::i18n::{Lang, t};
 use crate::ui::common::{
     action_btn, count_badge, fmt_rel_time, icon_btn, modal_backdrop, modal_header, render_avatar,
-    render_group_avatar,
+    render_group_avatar, vertical_scrollbar,
 };
 use crate::ui::icons::{IconKind, icon};
 use crate::ui::theme::{Palette, hex, hexa, palette};
@@ -261,7 +263,8 @@ pub struct ContactsPaneView {
     phone_input: Entity<InputState>,
     greeting_input: Entity<InputState>,
     friends_list_state: ListState,
-    groups_list_state: ListState,
+    groups_scroll: UniformListScrollHandle,
+    reqs_scroll: ScrollHandle,
     cached_friends_key: (usize, String, bool, bool),
     cached_friends: Rc<Vec<FriendListItem>>,
     cached_friends_count: usize,
@@ -281,6 +284,18 @@ pub struct ContactsPaneView {
 }
 
 impl ContactsPaneView {
+    /// Trả về `true` nếu tab Danh bạ hiện tại thực sự có nội dung cuộn dọc (`max_offset > 1px`).
+    pub fn active_mobile_list_scrollable(&self, cx: &App) -> bool {
+        let tab = self.store.read(cx).contacts_tab;
+        let max_y = match tab {
+            0 => logical(self.friends_list_state.max_offset_for_scrollbar().y),
+            1 => logical(self.groups_scroll.0.borrow().base_handle.max_offset().y),
+            2 => logical(self.reqs_scroll.max_offset().y),
+            _ => 0.0,
+        };
+        max_y > 1.0
+    }
+
     pub fn new(store: Entity<AppStore>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let lang = store.read(cx).lang();
         let search_input = cx.new(|cx| {
@@ -309,6 +324,11 @@ impl ContactsPaneView {
 
         let mut subs = Vec::new();
         subs.push(cx.observe(&store, |_, _, cx| cx.notify()));
+        subs.push(cx.subscribe(&store, |this, _, event, _| {
+            if matches!(event, crate::app::AppEvent::ZoomChanged) {
+                this.friends_list_state.remeasure();
+            }
+        }));
         subs.push(
             cx.subscribe_in(&search_input, window, |_this, _inp, _ev: &InputEvent, _w, cx| {
                 cx.notify();
@@ -348,7 +368,8 @@ impl ContactsPaneView {
             phone_input,
             greeting_input,
             friends_list_state: ListState::new(0, ListAlignment::Top, px(280.0)),
-            groups_list_state: ListState::new(0, ListAlignment::Top, px(280.0)),
+            groups_scroll: UniformListScrollHandle::new(),
+            reqs_scroll: ScrollHandle::new(),
             cached_friends_key: (usize::MAX, String::new(), false, true),
             cached_friends: Rc::new(Vec::new()),
             cached_friends_count: 0,
@@ -839,11 +860,14 @@ impl ContactsPaneView {
             )
         } else {
             let items_rc = self.cached_friends.clone();
+            let total_friends_items = items_rc.len();
+            let mobile_pad = self.store.read(cx).mobile_layout;
             let store_item = self.store.clone();
             let vlist = list(self.friends_list_state.clone(), move |ix, _window, cx| {
                 let Some(entry) = items_rc.get(ix) else {
                     return div().into_any_element();
                 };
+                let is_last_mobile = mobile_pad && ix + 1 == total_friends_items;
                 match entry {
                     FriendListItem::Letter(letter) => div()
                         .w_full()
@@ -895,6 +919,7 @@ impl ContactsPaneView {
                             .w_full()
                             .px(px(14.0))
                             .py(px(3.5))
+                            .when(is_last_mobile, |d| d.pb(px(88.0)))
                             .child(
                                 div()
                                     .id(ElementId::Name(SharedString::from(format!(
@@ -1021,8 +1046,8 @@ impl ContactsPaneView {
                                                 false,
                                                 pal,
                                                 move |ev, _, cx| {
-                                                    let x = f32::from(ev.position.x);
-                                                    let y = f32::from(ev.position.y);
+                                                    let x = logical(ev.position.x);
+                                                    let y = logical(ev.position.y);
                                                     let f_open = friend_more.clone();
                                                     view_more.update(cx, |this, cx| {
                                                         let same = this
@@ -1050,11 +1075,17 @@ impl ContactsPaneView {
             .h_full();
 
             div()
+                .relative()
                 .flex_1()
                 .min_h_0()
                 .w_full()
                 .overflow_hidden()
                 .child(vlist)
+                .child(vertical_scrollbar(
+                    "contacts-friends-scrollbar",
+                    &self.friends_list_state,
+                    pal,
+                ))
                 .into_any_element()
         };
 
@@ -1090,10 +1121,9 @@ impl ContactsPaneView {
                 })
                 .cloned()
                 .collect();
-            let gl = groups.len();
             self.cached_groups = Rc::new(groups);
             self.cached_groups_key = gkey;
-            self.groups_list_state.reset(gl);
+            self.groups_scroll.scroll_to_item(0, ScrollStrategy::Top);
         }
         let groups_len = self.cached_groups.len();
 
@@ -1128,10 +1158,16 @@ impl ContactsPaneView {
             )
         } else {
             let groups_rc = self.cached_groups.clone();
+            let mobile_pad = self.store.read(cx).mobile_layout;
             let store_item = self.store.clone();
-            let vlist = list(self.groups_list_state.clone(), move |ix, _window, cx| {
+            let vlist = uniform_list(
+                "contacts-groups-list",
+                groups_len + usize::from(mobile_pad),
+                move |range, _window, cx| {
+                range
+                    .map(|ix| {
                 let Some(g) = groups_rc.get(ix) else {
-                    return div().into_any_element();
+                    return div().h(px(64.0)).into_any_element();
                 };
                 let av = render_group_avatar(
                     &store_item,
@@ -1159,6 +1195,7 @@ impl ContactsPaneView {
 
                 div()
                     .w_full()
+                    .h(px(64.0))
                     .px(px(16.0))
                     .py(px(4.0))
                     .child(
@@ -1166,7 +1203,7 @@ impl ContactsPaneView {
                             .id(ElementId::Name(SharedString::from(format!(
                                 "group-row-{gid_key}"
                             ))))
-                            .min_h(px(56.0))
+                            .h(px(56.0))
                             .flex()
                             .items_center()
                             .gap(px(12.0))
@@ -1243,16 +1280,25 @@ impl ContactsPaneView {
                             ),
                     )
                     .into_any_element()
+                    })
+                    .collect()
             })
+            .track_scroll(&self.groups_scroll)
             .w_full()
             .h_full();
 
             div()
+                .relative()
                 .flex_1()
                 .min_h_0()
                 .w_full()
                 .overflow_hidden()
                 .child(vlist)
+                .child(vertical_scrollbar(
+                    "contacts-groups-scrollbar",
+                    &self.groups_scroll,
+                    pal,
+                ))
                 .into_any_element()
         };
 
@@ -1487,8 +1533,8 @@ impl ContactsPaneView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let vp = window.viewport_size();
-        let vw = f32::from(vp.width).max(360.0);
-        let vh = f32::from(vp.height).max(400.0);
+        let vw = logical(vp.width).max(360.0);
+        let vh = logical(vp.height).max(400.0);
         let side_w = if vw < 900.0 {
             0.0
         } else if vw < 1060.0 {
@@ -1682,15 +1728,21 @@ impl ContactsPaneView {
             .collect();
         let sent = s.sent_reqs.clone();
 
-        let vw = f32::from(window.viewport_size().width);
-        let side_w = if vw > 100.0 && vw < 900.0 {
+        let vw = logical(window.viewport_size().width);
+        let is_mobile_req = vw > 100.0 && vw < crate::ui::MOBILE_BP as f32;
+        let side_w = if is_mobile_req {
             0.0
         } else if vw > 100.0 && vw < 1060.0 {
             286.0
         } else {
             320.0
         };
-        let pane_w = if vw > 100.0 { (vw - 64.0 - side_w).max(280.0) } else { 780.0 };
+        let rail_w = if is_mobile_req { 0.0 } else { 64.0 };
+        let pane_w = if vw > 100.0 {
+            (vw - rail_w - side_w).max(280.0)
+        } else {
+            780.0
+        };
         let compact_cards = pane_w < 620.0;
         let card_w = if compact_cards {
             (pane_w - 32.0).clamp(240.0, 560.0)
@@ -1757,7 +1809,10 @@ impl ContactsPaneView {
         let mut scroller = div()
             .id("friend-reqs-scroll")
             .flex_1()
+            .min_h_0()
+            .w_full()
             .overflow_y_scroll()
+            .track_scroll(&self.reqs_scroll)
             .p(px(if compact_cards { 14.0 } else { 20.0 }))
             .flex()
             .flex_col()
@@ -2288,16 +2343,39 @@ impl ContactsPaneView {
             }
             scroller = scroller.child(sg_sec);
         }
+        if is_mobile_req {
+            scroller = scroller.child(div().h(px(88.0)).flex_shrink_0());
+        }
 
-        scroller.into_any_element()
+        div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .child(scroller)
+            .child(vertical_scrollbar(
+                "contacts-reqs-scrollbar",
+                &self.reqs_scroll,
+                pal,
+            ))
+            .into_any_element()
     }
 
     fn render_phone_tab(&self, pal: Palette, lang: Lang, cx: &mut Context<Self>) -> AnyElement {
+        let mobile_pb = if self.store.read(cx).mobile_layout {
+            96.0
+        } else {
+            20.0
+        };
         div()
             .id("phone-find-scroll")
             .flex_1()
             .overflow_y_scroll()
             .p(px(20.0))
+            .pb(px(mobile_pb))
             .child(
                 div()
                     .w_full()
@@ -2353,6 +2431,7 @@ pub struct CreateGroupModalView {
     name_input: Entity<InputState>,
     search_input: Entity<InputState>,
     selected: HashSet<String>,
+    list_scroll: ScrollHandle,
     last_search_fold: String,
     was_open: bool,
     last_lang: Lang,
@@ -2416,6 +2495,7 @@ impl CreateGroupModalView {
             name_input,
             search_input,
             selected: HashSet::new(),
+            list_scroll: ScrollHandle::new(),
             last_search_fold: String::new(),
             was_open: false,
             last_lang: lang,
@@ -2584,9 +2664,9 @@ impl Render for CreateGroupModalView {
             let total_matches = rows.len();
             let mut scroll_col = div()
                 .id("create-group-friend-list")
-                .h(px(310.0))
-                .w_full()
+                .size_full()
                 .overflow_y_scroll()
+                .track_scroll(&self.list_scroll)
                 .flex()
                 .flex_col()
                 .gap(px(4.0));
@@ -2603,11 +2683,12 @@ impl Render for CreateGroupModalView {
                         .id(ElementId::Name(SharedString::from(format!(
                             "cg-row-{uid_key}"
                         ))))
+                        .min_h(px(56.0))
                         .flex()
                         .items_center()
                         .gap(px(10.0))
                         .px(px(10.0))
-                        .py(px(7.0))
+                        .py(px(8.0))
                         .rounded(px(10.0))
                         .bg(if is_on { pal.accent_soft } else { pal.surface2 })
                         .border_1()
@@ -2668,7 +2749,18 @@ impl Render for CreateGroupModalView {
                         )),
                 );
             }
-            scroll_col.into_any_element()
+            div()
+                .relative()
+                .h(px(310.0))
+                .w_full()
+                .overflow_hidden()
+                .child(scroll_col)
+                .child(vertical_scrollbar(
+                    "create-group-scrollbar",
+                    &self.list_scroll,
+                    pal,
+                ))
+                .into_any_element()
         };
 
         let mut picked_col = div()
@@ -2965,6 +3057,7 @@ pub struct InviteMembersModalView {
     store: Entity<AppStore>,
     search_input: Entity<InputState>,
     selected: HashSet<String>,
+    list_scroll: ScrollHandle,
     last_search_fold: String,
     was_open: bool,
     last_lang: Lang,
@@ -3019,6 +3112,7 @@ impl InviteMembersModalView {
             store,
             search_input,
             selected: HashSet::new(),
+            list_scroll: ScrollHandle::new(),
             last_search_fold: String::new(),
             was_open: false,
             last_lang: lang,
@@ -3177,9 +3271,9 @@ impl Render for InviteMembersModalView {
         } else {
             let mut scroll_col = div()
                 .id("invite-members-friend-list")
-                .h(px(310.0))
-                .w_full()
+                .size_full()
                 .overflow_y_scroll()
+                .track_scroll(&self.list_scroll)
                 .flex()
                 .flex_col()
                 .gap(px(4.0));
@@ -3197,11 +3291,12 @@ impl Render for InviteMembersModalView {
                         .id(ElementId::Name(SharedString::from(format!(
                             "inv-row-{uid_key}"
                         ))))
+                        .min_h(px(56.0))
                         .flex()
                         .items_center()
                         .gap(px(10.0))
                         .px(px(10.0))
-                        .py(px(7.0))
+                        .py(px(8.0))
                         .rounded(px(10.0))
                         .bg(if is_on { pal.accent_soft } else { pal.surface2 })
                         .border_1()
@@ -3262,7 +3357,18 @@ impl Render for InviteMembersModalView {
                         )),
                 );
             }
-            scroll_col.into_any_element()
+            div()
+                .relative()
+                .h(px(310.0))
+                .w_full()
+                .overflow_hidden()
+                .child(scroll_col)
+                .child(vertical_scrollbar(
+                    "invite-members-scrollbar",
+                    &self.list_scroll,
+                    pal,
+                ))
+                .into_any_element()
         };
 
         let mut picked_col = div()

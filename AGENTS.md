@@ -2,10 +2,12 @@
 
 Chuẩn kỹ thuật và quy ước phát triển cho **Zalux** (`zalux-r`). Tài liệu này áp dụng chung cho cả lập trình viên và công cụ hỗ trợ lập trình (AI coding agents) làm việc trên repository.
 
-Chi tiết từng mảng quy chuẩn nằm trong thư mục `.agents/rules/`:
+Chi tiết từng mảng quy chuẩn nằm trong thư mục `.agents/rules/` và tài liệu định hướng:
 - `.agents/rules/architecture.md` — Kiến trúc Pure Rust + GPUI, tách luồng UI, tối ưu RAM/media và đa nền tảng.
 - `.agents/rules/security-and-license.md` — Mã hoá dữ liệu tại chỗ, an toàn auto-updater, giấy phép GPL-3.0-only, nhãn hiệu và chính sách chống lạm dụng.
 - `.agents/rules/verification.md` — Cổng kiểm thử bắt buộc và quy ước phát hành.
+- `ROADMAP.md` — Lộ trình tính năng chính thức và kiến trúc mục tiêu (Discuss-First, tránh trùng lặp PR).
+- `docs/DESIGN_PHILOSOPHY.md` — Triết lý UI/UX, nguyên tắc Rail tối giản, bố cục Settings chống FOMO, chọn đúng control (Stepped Slider dùng chung) và kỷ luật PR độc lập.
 
 ## Tóm tắt nhanh các nguyên tắc bắt buộc
 

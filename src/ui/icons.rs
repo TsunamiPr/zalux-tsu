@@ -5,7 +5,8 @@
 
 use std::borrow::Cow;
 
-use gpui::{AnyElement, AssetSource, Hsla, IntoElement, SharedString, Styled, px, svg};
+use crate::ui::zoom::px;
+use gpui::{AnyElement, AssetSource, Hsla, IntoElement, SharedString, Styled, svg};
 
 macro_rules! icon_svg {
     ($body:literal) => {
@@ -70,6 +71,7 @@ pub enum IconKind {
     ChevronRight,
     ChevronUp,
     ChevronDown,
+    Backspace,
     Plus,
     Minus,
     RotateCw,
@@ -118,6 +120,7 @@ pub enum IconKind {
     HeartFilled,
     Sun,
     Moon,
+    Contrast,
     Globe,
     Sliders,
 }
@@ -231,6 +234,9 @@ pub fn svg_bytes(kind: IconKind) -> &'static [u8] {
         IconKind::ChevronRight => icon_svg!(r#"<polyline points="9 6 15 12 9 18"/>"#),
         IconKind::ChevronUp => icon_svg!(r#"<polyline points="18 15 12 9 6 15"/>"#),
         IconKind::ChevronDown => icon_svg!(r#"<polyline points="6 9 12 15 18 9"/>"#),
+        IconKind::Backspace => icon_svg!(
+            r#"<path d="M21 5H9l-6 7 6 7h12a1 1 0 0 0 1-1V6a1 1 0 0 0-1-1z"/><line x1="17" y1="9" x2="11" y2="15"/><line x1="11" y1="9" x2="17" y2="15"/>"#
+        ),
         IconKind::Plus => icon_svg!(
             r#"<line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/>"#
         ),
@@ -368,6 +374,9 @@ pub fn svg_bytes(kind: IconKind) -> &'static [u8] {
         IconKind::Sun => icon_svg!(
             r#"<circle cx="12" cy="12" r="4"/><line x1="12" y1="2" x2="12" y2="4.5"/><line x1="12" y1="19.5" x2="12" y2="22"/><line x1="4.93" y1="4.93" x2="6.7" y2="6.7"/><line x1="17.3" y1="17.3" x2="19.07" y2="19.07"/><line x1="2" y1="12" x2="4.5" y2="12"/><line x1="19.5" y1="12" x2="22" y2="12"/><line x1="4.93" y1="19.07" x2="6.7" y2="17.3"/><line x1="17.3" y1="6.7" x2="19.07" y2="4.93"/>"#
         ),
+        IconKind::Contrast => icon_svg!(
+            r#"<circle cx="12" cy="12" r="9"/><path d="M5.64 18.36 18.36 5.64A9 9 0 0 1 5.64 18.36Z" fill="currentColor"/>"#
+        ),
         IconKind::Moon => icon_svg!(
             r#"<path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>"#
         ),
@@ -422,6 +431,7 @@ pub const fn icon_path(kind: IconKind) -> &'static str {
         IconKind::ChevronRight => "icons/chevron-right.svg",
         IconKind::ChevronUp => "icons/chevron-up.svg",
         IconKind::ChevronDown => "icons/chevron-down.svg",
+        IconKind::Backspace => "icons/backspace.svg",
         IconKind::Plus => "icons/plus.svg",
         IconKind::Minus => "icons/minus.svg",
         IconKind::RotateCw => "icons/rotate-cw.svg",
@@ -469,6 +479,7 @@ pub const fn icon_path(kind: IconKind) -> &'static str {
         IconKind::Heart => "icons/heart.svg",
         IconKind::HeartFilled => "icons/heart-filled.svg",
         IconKind::Sun => "icons/sun.svg",
+        IconKind::Contrast => "icons/contrast.svg",
         IconKind::Moon => "icons/moon.svg",
         IconKind::Globe => "icons/globe.svg",
         IconKind::Sliders => "icons/sliders.svg",
@@ -516,6 +527,7 @@ fn icon_from_path(path: &str) -> Option<IconKind> {
         "icons/chevron-right.svg" => IconKind::ChevronRight,
         "icons/chevron-up.svg" => IconKind::ChevronUp,
         "icons/chevron-down.svg" => IconKind::ChevronDown,
+        "icons/backspace.svg" => IconKind::Backspace,
         "icons/plus.svg" => IconKind::Plus,
         "icons/minus.svg" => IconKind::Minus,
         "icons/rotate-cw.svg" => IconKind::RotateCw,
@@ -563,6 +575,7 @@ fn icon_from_path(path: &str) -> Option<IconKind> {
         "icons/heart.svg" => IconKind::Heart,
         "icons/heart-filled.svg" => IconKind::HeartFilled,
         "icons/sun.svg" => IconKind::Sun,
+        "icons/contrast.svg" => IconKind::Contrast,
         "icons/moon.svg" => IconKind::Moon,
         "icons/globe.svg" => IconKind::Globe,
         "icons/sliders.svg" => IconKind::Sliders,

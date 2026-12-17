@@ -1,6 +1,7 @@
 //! Lớp ứng dụng (`src/app/`) — quản lý trạng thái GPUI, Tokio runtime,
 //! điều phối sự kiện realtime và toàn bộ luồng nghiệp vụ bất đồng bộ.
 
+pub mod app_lock;
 pub mod bank_qr;
 pub mod call_actions;
 pub mod chat_actions;
@@ -13,6 +14,7 @@ pub mod store;
 pub mod types;
 pub mod updater_actions;
 pub mod video_player;
+pub mod wallpaper;
 
 use std::future::Future;
 use std::path::Path;
@@ -100,36 +102,116 @@ pub fn clear_all_app_caches() {
 }
 
 pub fn copy_to_clipboard(text: &str) -> bool {
+    // Linux: ưu tiên process độc lập (`wl-copy`/`xclip`/`xsel`) giữ ownership
+    // clipboard vĩnh viễn — arboard drop instance cuối sẽ phá X11 selection server
+    // và chỉ nhờ clipboard manager (GNOME mặc định không có) giữ nội dung, khiến
+    // dán ra ngoài thất bại dù app còn sống. Pattern khớp `copy_image_to_clipboard`.
+    #[cfg(target_os = "linux")]
+    {
+        if copy_text_via_clip_tool(text) {
+            return true;
+        }
+    }
     if let Ok(mut cb) = arboard::Clipboard::new() {
         if cb.set_text(text.to_string()).is_ok() {
             return true;
         }
     }
-    #[cfg(target_os = "linux")]
-    {
-        use std::io::Write;
-        use std::process::{Command, Stdio};
-        for (bin, args) in [
-            ("wl-copy", &[][..]),
-            ("xclip", &["-selection", "clipboard"][..]),
-            ("xsel", &["--clipboard", "--input"][..]),
-        ] {
-            if let Ok(mut child) = Command::new(bin)
-                .args(args)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-            {
-                let owned = text.to_string();
-                std::thread::spawn(move || {
+    false
+}
+
+/// Spawn `wl-copy`/`xclip`/`xsel` (Linux) — process độc lập giữ clipboard ngay cả
+/// sau khi Zalux thoát hoặc arboard bị drop. Trả `true` khi tool đã thực sự nhận
+/// selection (không chỉ `spawn` thành công).
+#[cfg(target_os = "linux")]
+fn copy_text_via_clip_tool(text: &str) -> bool {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    use std::time::Duration;
+
+    let env_set = |key: &str| {
+        std::env::var_os(key)
+            .map(|v| !v.is_empty())
+            .unwrap_or(false)
+    };
+    let wayland = env_set("WAYLAND_DISPLAY");
+    let x11 = env_set("DISPLAY");
+    // (binary, args, usable): chỉ chạy tool có backend màn hình tương ứng. xclip/xsel
+    // thoát ngay vì "can't open display" khi DISPLAY rỗng nhưng `spawn` vẫn thành công,
+    // nên lọc trước để không báo copy sai và bỏ qua arboard (#0113).
+    let tools: &[(&str, &[&str], bool)] = if wayland {
+        &[
+            ("wl-copy", &[], true),
+            ("xclip", &["-selection", "clipboard"], x11),
+            ("xsel", &["--clipboard", "--input"], x11),
+        ]
+    } else {
+        &[
+            ("xclip", &["-selection", "clipboard"], x11),
+            ("xsel", &["--clipboard", "--input"], x11),
+            ("wl-copy", &[], wayland),
+        ]
+    };
+    for &(bin, args, usable) in tools {
+        if !usable {
+            continue;
+        }
+        let Ok(mut child) = Command::new(bin)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        else {
+            continue;
+        };
+
+        // Thăm dò ngắn (~9ms): tool không kết nối được display/compositor sẽ thoát
+        // ngay với mã lỗi; tool còn sống nghĩa là đã giữ selection (wl-copy fork
+        // rồi parent thoát 0 → vẫn tính thành công, không chờ child).
+        let mut early_exit: Option<std::process::ExitStatus> = None;
+        for attempt in 0..3u8 {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    early_exit = Some(status);
+                    break;
+                }
+                Ok(None) if attempt < 2 => std::thread::sleep(Duration::from_millis(3)),
+                Ok(None) => break,
+                Err(_) => break,
+            }
+        }
+        if let Some(status) = early_exit {
+            if status.success() {
+                return true;
+            }
+            continue;
+        }
+
+        // write + wait trên thread riêng: tool không fork (biến thể/treo) sẽ block
+        // thread clipboard, KHÔNG đóng băng UI thread (pattern copy_image_to_clipboard).
+        // Giữ `child` trong slot chia sẻ để dọn được nếu spawn thread thất bại.
+        let owned = text.to_string();
+        let slot = std::sync::Arc::new(std::sync::Mutex::new(Some(child)));
+        let slot_bg = std::sync::Arc::clone(&slot);
+        let spawned = std::thread::Builder::new()
+            .name(format!("zalux-clip-{bin}"))
+            .spawn(move || {
+                let mut child = slot_bg.lock().ok().and_then(|mut g| g.take());
+                if let Some(child) = child.as_mut() {
                     if let Some(mut stdin) = child.stdin.take() {
                         let _ = stdin.write_all(owned.as_bytes());
                     }
                     let _ = child.wait();
-                });
-                return true;
-            }
+                }
+            });
+        if spawned.is_ok() {
+            return true;
+        }
+        // Không spawn được thread canh stdin → dọn child (tránh zombie) rồi thử tool kế.
+        if let Some(mut c) = slot.lock().ok().and_then(|mut g| g.take()) {
+            let _ = c.kill();
+            let _ = c.wait();
         }
     }
     false
@@ -454,6 +536,14 @@ pub async fn save_file_dialog_native(
     let mut dlg = rfd::AsyncFileDialog::new()
         .set_title(title)
         .set_file_name(suggested_name);
+    #[cfg(target_os = "windows")]
+    if let Some(extension) = Path::new(suggested_name)
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .filter(|extension| !extension.is_empty() && extension.chars().all(char::is_alphanumeric))
+    {
+        dlg = dlg.add_filter(extension, &[extension]);
+    }
     if initial_dir.is_dir() {
         dlg = dlg.set_directory(initial_dir);
     }
@@ -560,20 +650,32 @@ pub fn reveal_in_folder(path: &str) {
             if pb.exists() {
                 let abs = std::fs::canonicalize(pb).unwrap_or_else(|_| pb.to_path_buf());
                 let uri = percent_encode_file_uri(&abs);
+                // Thư mục → ShowFolders (mở chính thư mục đó); file → ShowItems (mở
+                // thư mục cha và highlight file). Dùng ShowItems cho thư mục khiến
+                // Dolphin chỉ chọn thư mục trong parent → mở sai folder cha.
+                let method = if pb.is_dir() {
+                    "org.freedesktop.FileManager1.ShowFolders"
+                } else {
+                    "org.freedesktop.FileManager1.ShowItems"
+                };
+                // Chờ reply (spawn_blocking) để biết D-Bus thật sự thành công mới
+                // return; nếu thất bại sẽ fallback mở thư mục trực tiếp bên dưới.
                 let dbus_ok = std::process::Command::new("dbus-send")
                     .args([
                         "--session",
+                        "--print-reply",
                         "--dest=org.freedesktop.FileManager1",
                         "--type=method_call",
                         "/org/freedesktop/FileManager1",
-                        "org.freedesktop.FileManager1.ShowItems",
+                        method,
                         &format!("array:string:{uri}"),
                         "string:",
                     ])
                     .stdout(std::process::Stdio::null())
                     .stderr(std::process::Stdio::null())
-                    .spawn()
-                    .is_ok();
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false);
                 if dbus_ok {
                     return;
                 }

@@ -22,6 +22,41 @@ const KEYRING_SERVICE: &str = "me.zalo.lite.unofficial";
 const KEYRING_USER: &str = "session";
 const SESSION_FILE: &str = "session.json";
 
+/// Giới hạn số lần tự tạo lại phiên QR trong suốt khi phiên chết giữa chừng
+/// (`18010`/`18012` — server xoay QR với nhịp ngắn, phiên xoay sống ~15s nếu không
+/// ai quét kịp, #79). Xoay `-20` bình thường KHÔNG đếm (hiển thị QR mới trong cùng
+/// phiên). Vượt giới hạn thì dừng và trả nút "Lấy mã mới" về người dùng.
+const MAX_QR_AUTO_RESTARTS: u32 = 4;
+
+// Cùng định dạng với ảnh base64_qr của reqqr. URL chỉ là nội dung QR,
+// không thực hiện HTTP và không gửi token cho dịch vụ tạo ảnh bên ngoài.
+fn render_login_qr(token: &str) -> Option<String> {
+    use base64::Engine as _;
+    use image::{ImageBuffer, ImageFormat, Luma};
+    use qrcodegen::{QrCode, QrCodeEcc};
+
+    const MAX_TOKEN_BYTES: usize = 512;
+    if !(1..=MAX_TOKEN_BYTES).contains(&token.len())
+        || !token
+            .bytes()
+            .all(|b| b.is_ascii_graphic() && !matches!(b, b'&' | b'#' | b'?'))
+    {
+        return None;
+    }
+    let payload = format!("http://zaloapp.com/qr/l?tk={token}");
+    let code = QrCode::encode_text(&payload, QrCodeEcc::Medium).ok()?;
+    const BORDER: i32 = 4;
+    const SCALE: u32 = 6;
+    let side = (code.size() + 2 * BORDER) as u32 * SCALE;
+    let image = ImageBuffer::from_fn(side, side, |x, y| {
+        let dark = code.get_module((x / SCALE) as i32 - BORDER, (y / SCALE) as i32 - BORDER);
+        Luma([if dark { 0u8 } else { 255u8 }])
+    });
+    let mut png = std::io::Cursor::new(Vec::new());
+    image.write_to(&mut png, ImageFormat::Png).ok()?;
+    Some(base64::engine::general_purpose::STANDARD.encode(png.into_inner()))
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct SessionFile {
     #[serde(default)]
@@ -180,6 +215,31 @@ impl AppCore {
         Err("dùng qr_start (màn hình QR mới)".into())
     }
 
+    /// Tạo lại toàn bộ phiên QR (như `qr_start` nhưng không reset trạng thái UI).
+    /// Dùng khi server xoay QR giữa chừng: phiên sau xoay ngắn ngủi nên ta tạo
+    /// phiên mới có cửa sổ hợp lệ đầy đủ trong suốt với người dùng (#79).
+    async fn restart_qr_session(
+        &self,
+        client: &HttpClient,
+    ) -> Result<zalo_core::qr::QrBegin, String> {
+        let mut work_ctx = {
+            let mut ctx = Self::lock(&self.ctx).map_err(|e| e.to_string())?;
+            *ctx = create_pc_context(None);
+            ctx.imei = Some(zalo_core::utils::new_imei(PC_USER_AGENT));
+            ctx.secret_key = None;
+            ctx.uid = None;
+            ctx.clone()
+        };
+        let begun = qr::request_qr(client, &mut work_ctx)
+            .await
+            .map_err(|e| e.to_string())?;
+        {
+            let mut ctx = Self::lock(&self.ctx).map_err(|e| e.to_string())?;
+            *ctx = work_ctx;
+        }
+        Ok(begun)
+    }
+
     /// Bắt đầu QR PC flow. Poll loop chạy nền và emit `qr-status`/`qr-done`.
     pub async fn qr_start(&self) -> Result<Value, String> {
         eprintln!("[qr] qr_start (pc flow)");
@@ -217,26 +277,13 @@ impl AppCore {
         let image = begun.qr_image_b64.clone();
         let expires_in = begun.timeout_secs;
         let poll_interval = begun.retry_secs.max(2);
-        let scan_url = begun.scan_url;
-        let confirm_url = begun.confirm_url;
-        let timeout_secs = begun.timeout_secs.max(60);
-        let interval_secs = begun.retry_secs.max(2);
-
         // Báo waiting + ảnh NGAY (không đợi poll_scan đầu tiên, vì mạng chậm/timeout
         // sẽ khiến `qr_status` kẹt ở `starting` và UI mất QR).
         self.emit_status(json!({"state": "waiting", "qr_image": image}));
 
         let core = self.clone();
         tokio::spawn(async move {
-            core.qr_poll_loop(
-                client,
-                scan_url,
-                confirm_url,
-                timeout_secs,
-                interval_secs,
-                generation,
-            )
-            .await;
+            core.qr_poll_loop(client, begun, generation).await;
         });
 
         Ok(json!({
@@ -246,18 +293,11 @@ impl AppCore {
         }))
     }
 
-    #[allow(clippy::too_many_arguments)]
-    async fn qr_poll_loop(
-        self,
-        client: HttpClient,
-        mut scan_url: String,
-        mut confirm_url: String,
-        timeout_secs: i64,
-        interval_secs: i64,
-        generation: u64,
-    ) {
-        let mut deadline = Instant::now() + Duration::from_secs(timeout_secs.clamp(60, 150) as u64);
+    async fn qr_poll_loop(self, client: HttpClient, mut qr: qr::QrBegin, generation: u64) {
+        let mut deadline = Instant::now() + Duration::from_secs(qr.timeout_secs.clamp(60, 150) as u64);
+        qr.retry_secs = qr.retry_secs.max(2);
         let mut early_confirm: Option<Value> = None;
+        let mut qr_auto_restarts: u32 = 0;
 
         loop {
             if generation != self.current_qr_generation() {
@@ -271,20 +311,41 @@ impl AppCore {
                 self.emit_status(json!({"state": "expired"}));
                 return;
             }
-            match qr::poll_scan(&client, &scan_url).await {
+            let result = qr::poll_scan(&client, &qr.scan_url).await;
+            if generation != self.current_qr_generation() {
+                return;
+            }
+            if self.cancel_flag() {
+                self.emit_status(json!({"state": "cancelled"}));
+                return;
+            }
+            match result {
                 Ok(qr::QrStatus::NewQr {
                     qr_image_b64,
-                    scan_url: s2,
-                    confirm_url: c2,
+                    token,
+                    retry_secs,
+                    scan_url,
+                    confirm_url,
                 }) => {
-                    scan_url = s2;
-                    if !c2.is_empty() {
-                        confirm_url = c2;
+                    // Một số tài khoản chỉ nhận ntk, không kèm base64_qr (#111).
+                    qr.qr_image_b64 = if !qr_image_b64.is_empty() {
+                        qr_image_b64
+                    } else if let Some(image) = render_login_qr(&token).filter(|_| token != qr.token_id) {
+                        image
+                    } else {
+                        self.emit_status(json!({"state": "expired"}));
+                        return;
+                    };
+                    if !token.is_empty() {
+                        qr.token_id = token;
                     }
-                    deadline = Instant::now() + Duration::from_secs(timeout_secs.clamp(60, 150) as u64);
+                    qr.scan_url = scan_url;
+                    qr.confirm_url = confirm_url;
+                    qr.retry_secs = retry_secs.clamp(1, 60);
+                    deadline = Instant::now() + Duration::from_secs(qr.timeout_secs.clamp(60, 150) as u64);
                     self.emit_status(json!({
                         "state": "waiting",
-                        "qr_image": qr_image_b64,
+                        "qr_image": qr.qr_image_b64,
                         "refreshed": true,
                     }));
                 }
@@ -304,15 +365,48 @@ impl AppCore {
                     break;
                 }
                 Ok(qr::QrStatus::Expired) => {
-                    self.emit_status(json!({"state": "expired"}));
-                    return;
+                    // Phiên chết giữa chừng (`18010 Expired` / `18012 Invalid status`):
+                    // server xoay QR với nhịp ngắn đối với client bị flag, phiên xoay
+                    // chỉ sống ~15s nếu không ai quét kịp (#79). Tự tạo phiên mới
+                    // TRONG SUỐT (không emit `expired` để UI không xoá QR/nháy lỗi —
+                    // người dùng chỉ thấy QR thay đổi và quét tiếp như thường).
+                    qr_auto_restarts = qr_auto_restarts.saturating_add(1);
+                    eprintln!(
+                        "[qr] phiên chết sau xoay, tự tạo phiên mới trong suốt lần {qr_auto_restarts}/{MAX_QR_AUTO_RESTARTS}"
+                    );
+                    if qr_auto_restarts > MAX_QR_AUTO_RESTARTS {
+                        eprintln!("[qr] tự tạo phiên quá nhiều lần -> trả quyền chủ động về người dùng");
+                        self.emit_status(json!({
+                            "state": "error",
+                            "message": "Mã QR liên tục được server làm mới. Bấm “Lấy mã mới”.",
+                        }));
+                        return;
+                    }
+                    match Self::restart_qr_session(&self, &client).await {
+                        Ok(begun) => {
+                            qr = begun;
+                            qr.retry_secs = qr.retry_secs.max(2);
+                            deadline = Instant::now()
+                                + Duration::from_secs(qr.timeout_secs.clamp(60, 150) as u64);
+                            self.emit_status(json!({
+                                "state": "waiting",
+                                "qr_image": qr.qr_image_b64,
+                                "refreshed": true,
+                            }));
+                        }
+                        Err(e) => {
+                            eprintln!("[qr] tạo lại phiên QR thất bại: {e}");
+                            self.emit_status(json!({"state": "expired"}));
+                            return;
+                        }
+                    }
                 }
                 Err(e) => {
                     eprintln!("[qr] scan poll: {e}");
                     self.emit_status(json!({"state": "waiting"}));
                 }
             }
-            tokio::time::sleep(Duration::from_secs(interval_secs.max(2) as u64)).await;
+            tokio::time::sleep(Duration::from_secs(qr.retry_secs as u64)).await;
         }
 
         let confirm_data = if let Some(data) = early_confirm {
@@ -331,7 +425,7 @@ impl AppCore {
                     self.emit_status(json!({"state": "expired"}));
                     return;
                 }
-                match qr::poll_confirm(&client, &confirm_url).await {
+                match qr::poll_confirm(&client, &qr.confirm_url).await {
                     Ok(qr::QrStatus::Confirmed(data)) => {
                         break data;
                     }
@@ -621,6 +715,62 @@ impl AppCore {
     }
 
     /// Gọi API nhẹ để kiểm tra phiên. `None` = không kết luận được (lỗi mạng).
+    /// Gọi từ các đường API (đặc biệt gửi tin) khi gặp lỗi có thể do phiên hết hạn.
+    /// Chỉ `force_logout` khi `validate_session` kết luận chắc chắn (600/401/403);
+    /// lỗi mạng thường không kết luận được nên không đụng phiên (#57/#79 phản hồi user:
+    /// "đứt session cần quay lại màn QR, không thể cứ nằm trong shell mà gửi không được").
+    /// Có cooldown 5s + guard chống chạy song song để không spam khi nhiều tin lỗi dồn dập.
+    pub(crate) fn spawn_session_validate(&self) {
+        static STATE: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+        static INFLIGHT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        use std::sync::atomic::Ordering;
+
+        let mut last = match STATE.lock() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        if let Some(t) = *last {
+            if t.elapsed() < Duration::from_secs(5) {
+                return;
+            }
+        }
+        if INFLIGHT
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            return;
+        }
+        *last = Some(Instant::now());
+        drop(last);
+        let core = self.clone();
+        tokio::spawn(async move {
+            let verdict = tokio::time::timeout(Duration::from_secs(10), core.validate_session())
+                .await
+                .ok()
+                .flatten();
+            INFLIGHT.store(false, Ordering::Release);
+            if verdict == Some(false) {
+                eprintln!("[session] validate sau lỗi API: phiên đã hết hạn -> force_logout");
+                core.force_logout();
+            }
+        });
+    }
+
+    /// Nhận biết lỗi transport có phải "phiên hết hạn" không bàn cãi hay không.
+    pub(crate) fn note_session_error_if_auth(&self, err: &zalo_core::error::ZaloApiError) {
+        let auth = matches!(
+            err,
+            zalo_core::error::ZaloApiError::Coded { code, .. } if *code == 600
+        ) || matches!(
+            err,
+            zalo_core::error::ZaloApiError::Http(h)
+                if h.status().is_some_and(|s| matches!(s.as_u16(), 401 | 403))
+        );
+        if auth {
+            self.spawn_session_validate();
+        }
+    }
+
     pub(crate) async fn validate_session(&self) -> Option<bool> {
         let (secret, cookies, imei, uid) = {
             let ctx = Self::lock(&self.ctx).ok()?;
@@ -876,6 +1026,20 @@ pub fn cleanup_trashed_account_dirs(data_dir: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_qr_render_is_a_png_and_changes_with_token() {
+        use base64::Engine as _;
+        for bad in ["", "a&b", "a#b", "a?b", "a b", "a\0b", "a\x7f", "a\n", "mã"] {
+            assert!(render_login_qr(bad).is_none());
+        }
+        assert!(render_login_qr(&"x".repeat(513)).is_none());
+        assert!(render_login_qr(&"x".repeat(512)).is_some());
+        let first = render_login_qr("test-token-1").unwrap();
+        assert_ne!(first, render_login_qr("test-token-2").unwrap());
+        let png = base64::engine::general_purpose::STANDARD.decode(first).unwrap();
+        assert!(image::load_from_memory(&png).is_ok());
+    }
 
     fn test_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(

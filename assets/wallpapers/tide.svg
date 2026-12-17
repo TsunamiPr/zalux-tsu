@@ -1,0 +1,40 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="48" height="36" viewBox="0 0 1200 900">
+  <defs>
+    <linearGradient id="deep" x2="1" y2="1">
+      <stop stop-color="#143955"/><stop offset=".64" stop-color="#0c1c39"/><stop offset="1" stop-color="#162d47"/>
+    </linearGradient>
+    <path id="swell" d="M-80 600C207 240 354 871 735 534S1107 266 1300 390"/>
+    <g id="band">
+      <use href="#swell"/><use href="#swell" y="9"/><use href="#swell" y="18"/><use href="#swell" y="27"/>
+      <use href="#swell" y="36"/><use href="#swell" y="45"/><use href="#swell" y="54"/><use href="#swell" y="63"/>
+    </g>
+    <g id="ripple">
+      <path d="M-75 500C257 513 362 876 642 678S1084 475 1280 724"/>
+      <path d="M-75 508C257 521 362 884 642 686S1084 483 1280 732"/>
+    </g>
+  </defs>
+  <path fill="url(#deep)" d="M0 0H1200V900H0Z"/>
+  <g fill="none" stroke-width="2">
+    <g stroke="#5ab5bb" opacity=".84">
+      <use href="#band" opacity=".18" transform="translate(0 -162)"/>
+      <use href="#band" opacity=".36" y="-90"/>
+      <use href="#band" opacity=".68" y="-18"/>
+      <use href="#band" opacity=".58" y="54"/>
+      <use href="#band" opacity=".32" y="126"/>
+      <use href="#band" opacity=".16" y="198"/>
+    </g>
+    <g stroke="#b4ebe2">
+      <use href="#ripple" y="-48" opacity=".48"/><use href="#ripple" y="-32" opacity=".55"/>
+      <use href="#ripple" y="-16" opacity=".7"/><use href="#ripple" opacity=".9"/>
+      <use href="#ripple" y="16" opacity=".5"/><use href="#ripple" y="32" opacity=".3"/>
+      <use href="#ripple" y="48" opacity=".18"/>
+    </g>
+    <g stroke="#e5ba7e">
+      <use href="#swell" y="52"/>
+      <circle cx="358" cy="216" r="117" opacity=".52"/>
+      <circle cx="358" cy="216" r="129" opacity=".3"/>
+      <circle cx="358" cy="216" r="152" opacity=".15"/>
+    </g>
+  </g>
+  <path transform="translate(41 -98)" fill="#f1d79d" d="M326 217A98 98 0 1 0 410 345A85 85 0 0 1 326 217Z"/>
+</svg>

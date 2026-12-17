@@ -13,6 +13,7 @@ mod api;
 mod app;
 mod emoji_shortcode;
 mod i18n;
+mod message_code;
 mod reaction;
 mod selftest;
 #[allow(dead_code)]
@@ -20,12 +21,12 @@ mod system;
 #[allow(dead_code)]
 mod ui;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::{
-    px, size, App, AppContext, AsyncApp, Bounds, Entity, QuitMode, TitlebarOptions, WindowBounds,
+    App, AppContext, AsyncApp, Bounds, Entity, QuitMode, TitlebarOptions, WindowBounds,
     WindowDecorations, WindowHandle, WindowOptions,
 };
 use gpui_component::Root;
@@ -55,9 +56,11 @@ fn open_main_window(
     reopening_main: Rc<RefCell<bool>>,
     cx: &mut App,
 ) {
+    *reopening_main.borrow_mut() = true;
     let (logged_in, me_name) = {
         let s = store.read(cx);
-        (s.logged_in, s.me.name.trim().to_string())
+        let name = if s.app_lock.locked() { "" } else { s.me.name.trim() };
+        (s.logged_in, name.to_string())
     };
     let (w, h, maximized) = if logged_in {
         let (sw, sh, smax) = system::saved_chat_window_size();
@@ -65,8 +68,32 @@ fn open_main_window(
     } else {
         (boot_win.inner_w, boot_win.inner_h, boot_win.maximized)
     };
-    let win_size = size(px(w as f32), px(h as f32));
-    let bounds = Bounds::centered(None, win_size, cx);
+    let win_size = if logged_in || boot_win.has_saved_session {
+        ui::zoom::unscaled_window_size(w, h)
+    } else {
+        ui::zoom::window_size(w, h, cx.primary_display().as_deref())
+    };
+    let mut bounds = Bounds::centered(None, win_size, cx);
+    if logged_in || boot_win.has_saved_session {
+        if let Some((x, y)) = system::saved_chat_window_origin() {
+            let monitors: Vec<system::window_state::Rect> = cx
+                .displays()
+                .iter()
+                .map(|d| {
+                    let b = d.bounds();
+                    (
+                        f32::from(b.origin.x) as i32,
+                        f32::from(b.origin.y) as i32,
+                        f32::from(b.size.width) as u32,
+                        f32::from(b.size.height) as u32,
+                    )
+                })
+                .collect();
+            if system::window_state::position_is_sane(x as i32, y as i32, &monitors) {
+                bounds.origin = ui::zoom::unscaled_window_origin(x, y);
+            }
+        }
+    }
     let window_bounds = if maximized && !selftest::is_headless_self_test() {
         WindowBounds::Maximized(bounds)
     } else {
@@ -89,7 +116,7 @@ fn open_main_window(
         is_resizable: true,
         is_minimizable: true,
         app_id: Some("zalux-r".to_string()),
-        window_min_size: Some(size(px(boot_win.min_w as f32), px(boot_win.min_h as f32))),
+        window_min_size: Some(ui::zoom::unscaled_window_size(boot_win.min_w, boot_win.min_h)),
         window_decorations: Some(WindowDecorations::Server),
         icon,
         ..Default::default()
@@ -110,12 +137,7 @@ fn open_main_window(
         let store_close = store_win.clone();
         window.on_window_should_close(cx, move |window, cx| {
             if store_close.read(cx).logged_in {
-                let vp = window.viewport_size();
-                system::SystemManager::save_window_geometry(
-                    f32::from(vp.width) as f64,
-                    f32::from(vp.height) as f64,
-                    window.is_maximized(),
-                );
+                system::SystemManager::save_window_geometry(system::window_geometry(window));
             }
             true
         });
@@ -297,10 +319,45 @@ fn configure_safe_stdio_log() {
     }
 }
 
-fn main() {
-    // Phải chạy trước mọi kết nối mạng.
-    zalo_core::proxy::init(system::proxy_store::load());
+/// Parity Windows với `configure_safe_stdio_log` (#79): với `windows_subsystem = "windows"`
+/// stderr/stdout không gắn đâu cả, mọi `eprintln!` chẩn đoán (luồng QR, sync, call) đều
+/// mất trắng. Chuyển hướng cả hai handle sang `<data_dir>/app.log` (quay vòng 2 MB),
+/// giúp chẩn đoán sự cố mà người dùng không cần mở console. `ZALUX_STDERR=1` để giữ terminal.
+#[cfg(target_os = "windows")]
+fn configure_safe_stdio_log_windows() {
+    use std::os::windows::io::AsRawHandle;
 
+    if std::env::var("ZALUX_STDERR").ok().as_deref() == Some("1")
+        || selftest::is_headless_self_test()
+    {
+        return;
+    }
+
+    let Some(dir) = zalo_app::default_data_dir().ok() else {
+        return;
+    };
+    let _ = std::fs::create_dir_all(&dir);
+    zalo_app::vault::set_dir_mode_0700(&dir);
+    let log_path = dir.join("app.log");
+    rotate_log_if_oversized(&log_path, 2 * 1024 * 1024);
+    let Ok(file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+    else {
+        return;
+    };
+    let handle = file.as_raw_handle();
+    // Giữ handle sống suốt tiến trình (không đóng khi `file` bị drop).
+    std::mem::forget(file);
+    unsafe {
+        use windows_sys::Win32::System::Console::{SetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE};
+        let _ = SetStdHandle(STD_OUTPUT_HANDLE, handle);
+        let _ = SetStdHandle(STD_ERROR_HANDLE, handle);
+    }
+}
+
+fn main() {
     // Chế độ kiểm tra API liên tục không cần mở GUI (`--api-check` / `--api-watch [giây]`
     // hoặc `ZALUX_API_CHECK=1` / `ZALUX_API_WATCH=60`).
     if let Some(watch_secs) = selftest::cli_api_check_mode() {
@@ -313,6 +370,9 @@ fn main() {
 
     #[cfg(unix)]
     configure_safe_stdio_log();
+
+    #[cfg(target_os = "windows")]
+    configure_safe_stdio_log_windows();
 
     // Khống chế glibc C arenas cho các thư viện C (`libsqlite3`, `Mesa`, `Vulkan`)
     // vốn không đi qua `#[global_allocator]` của Rust. Phải gọi sớm trước khi spawn thread.
@@ -388,6 +448,7 @@ fn main() {
     system::SystemManager::install(api::events_tx());
 
     let boot_win = system::startup_window_plan();
+    let custom_font = ui::theme::custom_font::startup_font();
     let app_icon = image::load_from_memory(include_bytes!("../assets/zalux.png"))
         .ok()
         .map(|im| Arc::new(im.to_rgba8()));
@@ -433,6 +494,7 @@ fn main() {
         });
 
         let store = cx.new(|_| app::AppStore::new());
+        ui::zoom::init(store.clone(), cx);
         let (initial_theme, initial_font, initial_primary) = {
             let s = store.read(cx);
             (
@@ -441,6 +503,14 @@ fn main() {
                 s.shell_settings.primary_color.clone(),
             )
         };
+        if ui::theme::custom_font::is_custom(&initial_font) {
+            if let Some(font) = custom_font.and_then(|f| f.register(cx.text_system()).ok()) {
+                font.activate();
+            } else {
+                tracing::warn!("[ui-font] Không thể nạp phông tuỳ chỉnh, dùng phông hệ thống");
+            }
+        }
+        ui::theme::set_oled_dark(store.read(cx).shell_settings.oled_dark);
         ui::theme::set_ui_font_pref(&initial_font);
         ui::theme::set_primary_color(&initial_primary);
         ui::theme::sync_gpui_component_theme(&initial_theme, None, cx);
@@ -500,6 +570,7 @@ fn main() {
 
         let main_win: Rc<RefCell<Option<WindowHandle<Root>>>> = Rc::new(RefCell::new(None));
         let reopening_main: Rc<RefCell<bool>> = Rc::new(RefCell::new(false));
+        let hidden_by_tray = Rc::new(Cell::new(false));
         let incoming_win: Rc<RefCell<Option<WindowHandle<ui::call_window::IncomingCallWindowView>>>> =
             Rc::new(RefCell::new(None));
         let active_win: Rc<RefCell<Option<WindowHandle<Root>>>> = Rc::new(RefCell::new(None));
@@ -508,13 +579,25 @@ fn main() {
         {
             let main_win_sub = main_win.clone();
             let reopening_sub = reopening_main.clone();
+            let hidden_sub = hidden_by_tray.clone();
             let incoming_win_sub = incoming_win.clone();
             let active_win_sub = active_win.clone();
             let boot_win_sub = boot_win.clone();
             let icon_sub = app_icon.clone();
             cx.subscribe(&store, move |store, ev: &app::AppEvent, cx| match ev {
-                app::AppEvent::FocusMainWindow => {
+                app::AppEvent::FocusMainWindow
+                | app::AppEvent::TrayUnavailable
+                | app::AppEvent::LoggedInChanged(false) => {
                     let existing = *main_win_sub.borrow();
+                    if system::is_quitting() || *reopening_sub.borrow() {
+                        return;
+                    }
+                    if existing.is_some()
+                        && matches!(ev, app::AppEvent::TrayUnavailable | app::AppEvent::LoggedInChanged(false))
+                    {
+                        return;
+                    }
+                    hidden_sub.set(false);
                     if let Some(h) = existing {
                         let is_active = h
                             .update(cx, |_, window, _| window.is_window_active())
@@ -527,19 +610,14 @@ fn main() {
                         // tạo lại surface sạch (giữ nguyên toàn bộ `AppStore`) để Wayland map & focus.
                         #[cfg(target_os = "linux")]
                         {
+                            *reopening_sub.borrow_mut() = true;
                             let logged_in = store.read(cx).logged_in;
                             let _ = h.update(cx, |_, window, _| {
                                 if logged_in {
-                                    let vp = window.viewport_size();
-                                    system::SystemManager::save_window_geometry(
-                                        f32::from(vp.width) as f64,
-                                        f32::from(vp.height) as f64,
-                                        window.is_maximized(),
-                                    );
+                                    system::SystemManager::save_window_geometry(system::window_geometry(window));
                                 }
                                 window.remove_window();
                             });
-                            *reopening_sub.borrow_mut() = true;
                             *main_win_sub.borrow_mut() = None;
                             open_main_window(
                                 store.clone(),
@@ -582,12 +660,7 @@ fn main() {
                         let logged_in = store.read(cx).logged_in;
                         let _ = h.update(cx, |_, window, _| {
                             if logged_in {
-                                let vp = window.viewport_size();
-                                system::SystemManager::save_window_geometry(
-                                    f32::from(vp.width) as f64,
-                                    f32::from(vp.height) as f64,
-                                    window.is_maximized(),
-                                );
+                                system::SystemManager::save_window_geometry(system::window_geometry(window));
                             }
                         });
                     }
@@ -637,19 +710,23 @@ fn main() {
         app::events::start_event_pump(store.clone(), cx);
         app::events::start_periodic_refresh(store.clone(), cx);
         app::updater_actions::start_background_update_check(store.clone(), cx);
-        app::events::boot_session(store.clone(), cx);
+        ui::app_lock::start(store.clone(), cx);
 
         // Mặc định đóng cửa sổ (nút X) thu gọn xuống khay hệ thống khi `minimize_to_tray` bật và
         // môi trường có tray; thoát hẳn khi người dùng tắt tuỳ chọn đó, bấm Ctrl+Q hoặc chọn "Thoát".
         {
             let main_win_closed = main_win.clone();
             let reopening_closed = reopening_main.clone();
+            let hidden_closed = hidden_by_tray.clone();
             let store_closed = store.clone();
             cx.on_window_closed(move |cx, win_id| {
                 let mut guard = main_win_closed.borrow_mut();
                 if guard.map(|h| h.window_id() == win_id).unwrap_or(false) {
                     *guard = None;
                     system::SystemManager::set_window_focused(false);
+                    if !*reopening_closed.borrow() {
+                        ui::app_lock::lock(&store_closed, cx);
+                    }
                 }
                 drop(guard);
 
@@ -657,7 +734,8 @@ fn main() {
                     return;
                 }
 
-                let keep_in_tray = store_closed.read(cx).shell_settings.minimize_to_tray
+                let keep_in_tray = (hidden_closed.get()
+                    || store_closed.read(cx).shell_settings.minimize_to_tray)
                     && system::SystemManager::tray_available();
                 if cx.windows().is_empty() && (system::is_quitting() || !keep_in_tray) {
                     let had_sync = api::force_stop_sync_now();
@@ -710,15 +788,42 @@ fn main() {
             .detach();
         }
 
-        open_main_window(
-            store.clone(),
-            &boot_win,
-            app_icon.clone(),
-            main_win.clone(),
-            reopening_main.clone(),
-            cx,
-        );
-        cx.activate(true);
+        let start_minimized = store.read(cx).shell_settings.start_minimized
+            && !selftest::is_headless_self_test();
+        if start_minimized && boot_win.has_saved_session {
+            system::SystemManager::set_window_focused(false);
+            hidden_by_tray.set(true);
+            // DBus và Shell_NotifyIcon đăng ký bất đồng bộ. Không chặn luồng giao diện.
+            cx.spawn(async move |cx: &mut AsyncApp| {
+                for _ in 0..20 {
+                    if system::SystemManager::tray_available() || !hidden_by_tray.get() {
+                        break;
+                    }
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(50))
+                        .await;
+                }
+                let stay_hidden = system::should_start_hidden(
+                    start_minimized,
+                    boot_win.has_saved_session,
+                    system::SystemManager::tray_available(),
+                );
+                if hidden_by_tray.get() && !stay_hidden {
+                    store.update(cx, |_, cx| cx.emit(app::AppEvent::FocusMainWindow));
+                }
+            })
+            .detach();
+        } else {
+            open_main_window(
+                store.clone(),
+                &boot_win,
+                app_icon.clone(),
+                main_win.clone(),
+                reopening_main.clone(),
+                cx,
+            );
+            cx.activate(true);
+        }
     });
 
     drop(_tokio_guard);

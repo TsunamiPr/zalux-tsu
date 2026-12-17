@@ -11,10 +11,11 @@ use std::collections::HashSet;
 use std::time::Duration;
 
 use gpui::prelude::*;
+use crate::ui::zoom::{logical, px};
 use gpui::{
     Animation, AnimationExt as _, AnyElement, App, BoxShadow, Context, ElementId, Entity,
     FontWeight, MouseButton, MouseMoveEvent, MouseUpEvent, SharedString, Subscription, Window,
-    div, linear_color_stop, linear_gradient, point, px,
+    div, linear_color_stop, linear_gradient, point,
 };
 use gpui_component::Sizable as _;
 use gpui_component::input::{Input, InputEvent, InputState};
@@ -217,7 +218,7 @@ impl Render for CallPillView {
             return div().into_any_element();
         };
 
-        let vp_h = f32::from(window.viewport_size().height).max(300.0);
+        let vp_h = logical(window.viewport_size().height).max(300.0);
         let max_y = (vp_h - 68.0).max(68.0);
         self.top_y = self.top_y.clamp(12.0, max_y);
 
@@ -471,7 +472,7 @@ impl Render for CallPillView {
                 cx.listener(|this, ev: &gpui::MouseDownEvent, _, cx| {
                     cx.stop_propagation();
                     this.dragging = true;
-                    this.drag_start_mouse_y = f32::from(ev.position.y);
+                    this.drag_start_mouse_y = logical(ev.position.y);
                     this.drag_start_top_y = this.top_y;
                     this.drag_moved = false;
                     cx.notify();
@@ -522,11 +523,11 @@ impl Render for CallPillView {
                     if !this.dragging {
                         return;
                     }
-                    let dy = f32::from(ev.position.y) - this.drag_start_mouse_y;
+                    let dy = logical(ev.position.y) - this.drag_start_mouse_y;
                     if dy.abs() > 4.0 {
                         this.drag_moved = true;
                     }
-                    let vp_h = f32::from(window.viewport_size().height).max(300.0);
+                    let vp_h = logical(window.viewport_size().height).max(300.0);
                     let max_y = (vp_h - 68.0).max(68.0);
                     this.top_y = (this.drag_start_top_y + dy).clamp(12.0, max_y);
                     cx.notify();

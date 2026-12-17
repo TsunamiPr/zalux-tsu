@@ -313,6 +313,63 @@ impl AppCore {
         local_saved_path(&self.data_dir, title, href)
     }
 
+    /// Đường dẫn file JSON lưu ánh xạ URL → bản đã lưu ngoài kho nội bộ (Save-As,
+    /// Downloads, thư mục người dùng chọn, folder giải nén) theo từng tài khoản.
+    /// `uid` tường minh để tác vụ nền không ghi nhầm tài khoản sau khi đăng xuất/đổi acc.
+    fn saved_file_records_path(&self, uid: &str) -> PathBuf {
+        let uid = uid.trim();
+        if !uid.is_empty() {
+            if let Some(dir) = crate::db::account_dir(&self.data_dir, uid) {
+                return dir.join("saved_files.json");
+            }
+        }
+        self.account_data_dir().join("saved_files.json")
+    }
+
+    /// Nạp lại các bản ghi đã lưu ngoài kho; bỏ entry nếu file/thư mục không còn tồn tại.
+    pub fn load_saved_file_records(&self, uid: &str) -> std::collections::HashMap<String, String> {
+        let Ok(raw) = std::fs::read_to_string(self.saved_file_records_path(uid)) else {
+            return Default::default();
+        };
+        let map: std::collections::HashMap<String, String> =
+            serde_json::from_str(&raw).unwrap_or_default();
+        map.into_iter()
+            .filter(|(u, p)| !u.trim().is_empty() && !p.trim().is_empty() && Path::new(p).exists())
+            .collect()
+    }
+
+    /// Ghi nhớ đường dẫn đã lưu cho `url` (ghi bền qua restart/đăng nhập lại).
+    /// Read-modify-write được tuần tự hoá để nhiều ảnh album lưu xong cùng lúc không mất entry.
+    pub fn remember_saved_file_record(&self, uid: &str, url: &str, local_path: &str) {
+        let url = url.trim();
+        let local_path = local_path.trim();
+        if url.is_empty() || local_path.is_empty() {
+            return;
+        }
+        static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+        let _guard = LOCK.get_or_init(|| std::sync::Mutex::new(())).lock().ok();
+        let path = self.saved_file_records_path(uid);
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+            crate::vault::set_dir_mode_0700(dir);
+        }
+        let mut map: std::collections::HashMap<String, String> = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default();
+        // Dọn entry cũ có file đã bị xoá/di chuyển để file JSON không phình vô hạn.
+        map.retain(|_, p| Path::new(p).exists());
+        map.insert(url.to_string(), local_path.to_string());
+        let Ok(raw) = serde_json::to_string(&map) else {
+            return;
+        };
+        let tmp = path.with_extension(format!("json.tmp-{}", std::process::id()));
+        if std::fs::write(&tmp, raw).is_ok() {
+            crate::vault::set_file_mode_0600(&tmp);
+            let _ = std::fs::rename(&tmp, &path);
+        }
+    }
+
     /// Tải ảnh gốc tối ưu tốc độ (zero re-encode cho JPEG/PNG/WebP/GIF/BMP) và lưu cache đĩa
     /// riêng cho tài khoản tại `accounts/<uid>/thumbs/<key>-orig.bin`.
     ///
@@ -583,7 +640,16 @@ impl AppCore {
 
         let fk = media_file_key(url);
         if let Some(existing) = self.db.lookup_local_file(&fk) {
-            return Ok(PathBuf::from(existing.local_path));
+            // #84: cache lookup phải kiểm tra file còn tồn tại và > 0 byte — file rác
+            // (đứt ngang giữa chừng / HTML lỗi CDN) được cache trước đây sẽ làm video
+            // không phát vĩnh viễn; bỏ entry hỏng để tải lại ngay bên dưới.
+            let valid = std::fs::metadata(&existing.local_path)
+                .map(|md| md.len() > 0)
+                .unwrap_or(false);
+            if valid {
+                return Ok(PathBuf::from(existing.local_path));
+            }
+            self.db.delete_local_file_entry(&fk);
         }
 
         let name = sanitize_download_name(file_name, parsed.path());
@@ -648,6 +714,75 @@ impl AppCore {
     /// Giữ chữ ký cũ tương thích mọi caller: lưu vào kho tài khoản hiện tại (không giới hạn 32MB).
     pub async fn save_original(&self, url: &str, file_name: &str) -> Result<PathBuf, String> {
         self.save_for_thread("", "", "", url, file_name).await
+    }
+
+    /// #84: buộc tải lại media — xoá entry cache (`local_files`) + các file cache
+    /// nội bộ của `file_key` rồi gọi lại `save_for_thread`. Dùng cho nút "Tải lại"
+    /// trên lightbox video khi cache/file rác làm phát thất bại.
+    pub async fn force_redownload_media(
+        &self,
+        thread_id: &str,
+        msg_id: &str,
+        kind: &str,
+        url: &str,
+        file_name: &str,
+    ) -> Result<PathBuf, String> {
+        let fk = media_file_key(url);
+        let root = self.account_files_dir();
+        let mut cache_dirs: Vec<PathBuf> = Vec::new();
+
+        if let Some(existing) = self.db.lookup_local_file(&fk) {
+            let path = PathBuf::from(&existing.local_path);
+            // Thư mục thực tế đang giữ file là nguồn chuẩn — không phụ thuộc
+            // `thread_id` caller truyền vào (có thể rỗng/khác hội thoại gốc).
+            if let Some(parent) = path.parent() {
+                if parent.starts_with(&root) && parent != root {
+                    cache_dirs.push(parent.to_path_buf());
+                }
+            }
+            // Xoá file trước; lỗi thật (bị khoá/quyền) phải báo lên caller và giữ
+            // nguyên DB entry để lần retry sau còn dọn đúng đường dẫn.
+            match std::fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(format!("không xoá được cache video cũ: {e}")),
+            }
+            // Thư mục key legacy/thread cũ (nếu khác thư mục hiện tại).
+            let mut owners: Vec<&str> = vec![existing.thread_id.as_str(), thread_id];
+            owners.sort_unstable();
+            owners.dedup();
+            for owner in owners {
+                let thread_seg = sanitize_thread_dir(owner);
+                for key in [short_key_hash(&fk), legacy_short_key_hash(&fk)] {
+                    let dir = root.join(&thread_seg).join(key);
+                    if dir.is_dir() && !cache_dirs.iter().any(|d| d == &dir) {
+                        cache_dirs.push(dir);
+                    }
+                }
+            }
+        } else {
+            // Không có entry DB: vẫn dọn vị trí mà `save_for_thread` sẽ ghi tới.
+            let thread_seg = sanitize_thread_dir(thread_id);
+            for key in [short_key_hash(&fk), legacy_short_key_hash(&fk)] {
+                let dir = root.join(&thread_seg).join(key);
+                if dir.is_dir() {
+                    cache_dirs.push(dir);
+                }
+            }
+        }
+
+        for dir in cache_dirs {
+            // Nếu xoá thất bại (file bị khoá/không quyền) phải báo lên caller —
+            // không âm thầm để `save_for_thread` trả lại file rác đã cache (#84).
+            if let Err(e) = std::fs::remove_dir_all(&dir) {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    return Err(format!("không xoá được cache video cũ: {e}"));
+                }
+            }
+        }
+        self.db.delete_local_file_entry(&fk);
+        self.save_for_thread(thread_id, msg_id, kind, url, file_name)
+            .await
     }
 
     /// Xuất (Save As) tệp/media ra đường dẫn do người dùng chọn (ví dụ `~/Downloads/...`):
@@ -806,7 +941,7 @@ impl AppCore {
             .ok()
             .map(|p| p.cookies.trim().to_string())
             .unwrap_or_default();
-        let client = zalo_core::proxy::client_builder()
+        let client = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(20))
             .build()
             .map_err(|e| e.to_string())?;
@@ -1062,6 +1197,7 @@ impl AppCore {
             disk_total_bytes,
             disk_free_bytes,
             db_bytes,
+            wallpaper_bytes: dir_usage(&acc_dir.join("wallpapers"), false).0,
             thumbs_bytes: 0,
             thumbs_count: 0,
             files_bytes,
@@ -1083,7 +1219,13 @@ impl AppCore {
         let legacy_has_files = legacy_dl.is_dir()
             && std::fs::read_dir(&legacy_dl)
                 .ok()
-                .map(|mut rd| rd.any(|e| e.ok().is_some_and(|x| x.path().is_file())))
+                .map(|mut rd| {
+                    rd.any(|e| {
+                        e.ok()
+                            .and_then(|x| x.file_type().ok())
+                            .is_some_and(|ft| ft.is_file())
+                    })
+                })
                 .unwrap_or(false);
         let legacy_name_map: Option<HashMap<String, (String, String)>> = if legacy_has_files {
             let map = self.build_legacy_download_thread_map();
@@ -1185,20 +1327,26 @@ impl AppCore {
         // Quét bổ sung mọi file nằm trong `accounts/<uid>/files/<tid>/` chưa có trong `local_files`.
         if let Ok(rd) = std::fs::read_dir(&files_root) {
             for ent in rd.flatten() {
-                let tdir = ent.path();
-                if !tdir.is_dir() {
+                let Ok(ft) = ent.file_type() else {
+                    continue;
+                };
+                if !ft.is_dir() {
                     continue;
                 }
+                let tdir = ent.path();
                 let tid = ent.file_name().to_string_lossy().to_string();
                 let folder_hint = tdir.to_string_lossy().to_string();
                 let mut stack = vec![tdir];
                 while let Some(cur) = stack.pop() {
                     if let Ok(sub) = std::fs::read_dir(&cur) {
                         for item in sub.flatten() {
+                            let Ok(ift) = item.file_type() else {
+                                continue;
+                            };
                             let p = item.path();
-                            if p.is_dir() {
+                            if ift.is_dir() {
                                 stack.push(p);
-                            } else if p.is_file() && !tracked_paths.contains(&p) {
+                            } else if ift.is_file() && !tracked_paths.contains(&p) {
                                 let sz = item.metadata().map(|m| m.len()).unwrap_or(0);
                                 let name = item.file_name().to_string_lossy().to_string();
                                 let kind = infer_media_kind(&name, &name);
@@ -1218,8 +1366,10 @@ impl AppCore {
             let legacy_dl_str = legacy_dl.to_string_lossy().to_string();
             if let Ok(rd) = std::fs::read_dir(&legacy_dl) {
                 for ent in rd.flatten() {
-                    let p = ent.path();
-                    if !p.is_file() {
+                    let Ok(ft) = ent.file_type() else {
+                        continue;
+                    };
+                    if !ft.is_file() {
                         continue;
                     }
                     let sz = ent.metadata().map(|m| m.len()).unwrap_or(0);
@@ -1257,6 +1407,7 @@ impl AppCore {
             disk_total_bytes,
             disk_free_bytes,
             db_bytes,
+            wallpaper_bytes: dir_usage(&acc_dir.join("wallpapers"), false).0,
             thumbs_bytes,
             thumbs_count,
             files_bytes,
@@ -1698,7 +1849,17 @@ impl AppCore {
             UploadKind::Image => {
                 let width = plan.width.ok_or_else(|| "không đọc được kích thước ảnh".to_string())?;
                 let height = plan.height.ok_or_else(|| "không đọc được kích thước ảnh".to_string())?;
-                let desc = caption.trim();
+                // Guard phòng thủ #82: wire rule Zalo chỉ cho phép `desc` trên TẤM ảnh
+                // duy nhất. Album (totalItemInGroup > 1) phải để `desc` rỗng — caption
+                // gửi riêng bằng tin nhắn text.
+                let desc = if photo_group
+                    .map(|g| g.total_item_in_group > 1)
+                    .unwrap_or(false)
+                {
+                    String::new()
+                } else {
+                    caption.trim().to_string()
+                };
                 let mut p = json!({
                     "photoId": up.get("photoId").cloned().unwrap_or(Value::Null),
                     "clientId": now_ms().to_string(),
@@ -3034,6 +3195,8 @@ pub struct AccountStorageSummary {
     pub disk_total_bytes: u64,
     pub disk_free_bytes: u64,
     pub db_bytes: u64,
+    #[serde(default)]
+    pub wallpaper_bytes: u64,
     pub thumbs_bytes: u64,
     pub thumbs_count: usize,
     pub files_bytes: u64,
@@ -3152,13 +3315,17 @@ fn dir_usage(dir: &Path, skip_protected: bool) -> (u64, usize) {
     while let Some(cur) = stack.pop() {
         if let Ok(rd) = std::fs::read_dir(&cur) {
             for ent in rd.flatten() {
-                let p = ent.path();
-                if p.is_dir() {
-                    stack.push(p);
-                } else if p.is_file() {
+                // Dùng `file_type()` (0 syscall trên Windows NTFS, đọc thẳng từ `WIN32_FIND_DATAW`)
+                // thay vì gọi `p.is_dir()` + `p.is_file()` + `ent.metadata()` (= 3 syscall/tệp).
+                let Ok(ft) = ent.file_type() else {
+                    continue;
+                };
+                if ft.is_dir() {
+                    stack.push(ent.path());
+                } else if ft.is_file() {
                     if skip_protected {
-                        let nm = ent.file_name().to_string_lossy().to_string();
-                        if is_protected_asset(&nm) {
+                        let nm = ent.file_name();
+                        if is_protected_asset(&nm.to_string_lossy()) {
                             continue;
                         }
                     }
@@ -3390,6 +3557,27 @@ mod tests {
         let p2 = next_available_download_path(&dir, "baocao.pdf");
         assert_eq!(p2.file_name().unwrap(), "baocao (2).pdf");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wallpaper_counts_once_and_survives_cache_cleanup_and_reopen() {
+        let (core, dir) = test_core("wallpaper");
+        core.db.switch_account(&dir, "1001").unwrap();
+        let g = core.db.current_db_gen();
+        let data = Some((b"image".as_slice(), crate::db::wallpaper::Effects::default()));
+        core.db.set_wallpaper("1001", g, None, data).unwrap();
+        core.db.set_wallpaper("1001", g, Some("t1"), data).unwrap();
+        assert_eq!(core.storage_summary_fast().wallpaper_bytes, 5);
+        let summary = core.storage_summary();
+        assert_eq!(summary.wallpaper_bytes, 5);
+        assert_eq!(summary.files_bytes, 0);
+        core.clear_account_storage(&["t1".into()], "all", true, true);
+        drop(core);
+        let db = crate::db::Db::open_for_account(&dir, "1001").unwrap();
+        let saved = db.wallpaper("1001", db.current_db_gen(), Some("t1")).unwrap();
+        assert_eq!(saved.unwrap().0, b"image");
+        drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3958,6 +4146,24 @@ mod tests {
         core.register_local_folder("t1", url, "my_project", &sent_dir, 4096);
         let found = core.saved_file("my_project.zip", url).expect("folder saved");
         assert!(Path::new(&found).is_dir());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn saved_file_records_persist_and_drop_missing_paths() {
+        let (core, dir) = test_core("saved-records");
+        let chosen = dir.join("chosen");
+        std::fs::create_dir_all(&chosen).unwrap();
+        let photo = chosen.join("a.jpg");
+        std::fs::write(&photo, b"jpg-bytes").unwrap();
+        let url = "https://photo.zdn.vn/album/a.jpg";
+        core.remember_saved_file_record("", url, photo.to_str().unwrap());
+        // Entry trỏ file không tồn tại phải bị lọc khi nạp lại (không hiện "đã lưu" ma).
+        let missing = dir.join("missing.jpg");
+        core.remember_saved_file_record("", "https://photo.zdn.vn/album/missing.jpg", missing.to_str().unwrap());
+        let map = core.load_saved_file_records("");
+        assert_eq!(map.get(url).map(String::as_str), photo.to_str());
+        assert!(!map.contains_key("https://photo.zdn.vn/album/missing.jpg"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

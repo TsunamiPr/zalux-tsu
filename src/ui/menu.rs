@@ -11,9 +11,10 @@ use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use gpui::prelude::*;
+use crate::ui::zoom::{logical, px};
 use gpui::{
     Animation, AnimationExt as _, AnyElement, App, AsyncApp, ElementId, Entity, FontWeight, Hsla,
-    MouseButton, SharedString, Window, div, px,
+    MouseButton, SharedString, Window, div,
 };
 
 use crate::api;
@@ -70,8 +71,8 @@ pub fn clamp_submenu_pos(
 
 fn live_viewport(store: &AppStore, window: &Window) -> (f64, f64) {
     let sz = window.viewport_size();
-    let vw = f32::from(sz.width) as f64;
-    let vh = f32::from(sz.height) as f64;
+    let vw = logical(sz.width) as f64;
+    let vh = logical(sz.height) as f64;
     if vw > 100.0 && vh > 100.0 {
         (vw, vh)
     } else if store.viewport.0 > 100.0 && store.viewport.1 > 100.0 {
@@ -141,6 +142,7 @@ pub(crate) fn snapshot_react_profiles() -> HashMap<String, api::UserMini> {
 
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct MenuCtx {
+    pub album: bool,
     pub mine: bool,
     pub system: bool,
     pub group: bool,
@@ -151,6 +153,10 @@ pub struct MenuCtx {
     pub hidden: bool,
     pub has_reactions: bool,
     pub media: Option<MediaMenu>,
+    /// Media đã có bản local đã lưu (`saved_files`) — hiện action "Mở trong thư mục".
+    pub has_saved_media: bool,
+    /// Toàn bộ ảnh trong cụm album đã có bản local (để thay "Lưu tất cả" bằng "Mở thư mục").
+    pub album_all_saved: bool,
     pub poll: Option<api::PollInfo>,
 }
 
@@ -183,17 +189,32 @@ pub fn menu_items(ctx: &MenuCtx) -> Vec<&'static str> {
         out.push("copypoll");
     }
     if ctx.media.is_some() {
-        out.extend(["open", "copylink"]);
-        if ctx.media.as_ref().is_some_and(|m| m.savable) {
-            out.push("save");
+        // Menu chính chỉ giữ action media cốt lõi; open/copylink chuyển vào submenu
+        // "Tuỳ chọn khác" để bớt trùng lặp với hover toolbar.
+        if let Some(media) = ctx.media.as_ref().filter(|media| media.savable) {
+            if media.label == PHOTO_LABEL {
+                if ctx.album {
+                    out.push(SAVE_PHOTO_AS);
+                    if ctx.album_all_saved {
+                        out.push("openfolder");
+                    } else {
+                        out.push("save");
+                        if ctx.has_saved_media {
+                            out.push("openfolder");
+                        }
+                    }
+                } else if ctx.has_saved_media {
+                    out.push("openfolder");
+                } else {
+                    out.push(SAVE_PHOTO_AS);
+                }
+            } else {
+                out.push("save");
+                if ctx.has_saved_media {
+                    out.push("openfolder");
+                }
+            }
         }
-    }
-    if !ctx.oa && ctx.has_ids {
-        out.push("pin");
-    }
-    out.push("star");
-    if ctx.has_reactions {
-        out.push("viewreact");
     }
     out.push("detail");
     out.push("more");
@@ -203,9 +224,21 @@ pub fn menu_items(ctx: &MenuCtx) -> Vec<&'static str> {
     out
 }
 
-/// Mục trong submenu "Tuỳ chọn khác": lưu docs, nhắc hẹn, chuyển vào thùng rác, xóa ở phía tôi, thu hồi.
+/// Mục trong submenu "Tuỳ chọn khác": lưu docs, mở/copy link media, ghim, đánh dấu,
+/// nhắc hẹn, chuyển vào thùng rác, xóa ở phía tôi, thu hồi.
 pub fn more_items(ctx: &MenuCtx) -> Vec<&'static str> {
     let mut out = vec!["savedoc"];
+    if ctx.media.is_some() {
+        out.push("open");
+        out.push("copylink");
+    }
+    if !ctx.oa && ctx.has_ids {
+        out.push("pin");
+    }
+    out.push("star");
+    if ctx.has_reactions {
+        out.push("viewreact");
+    }
     if !ctx.system {
         out.push("remind");
         out.push("trashmsg");
@@ -252,7 +285,7 @@ pub fn media_menu_of(m: &api::Message) -> Option<MediaMenu> {
     }
     let a = m.attachment.as_ref()?;
     let (url, label, savable) = match a.kind.as_str() {
-        "image" | "gif" => (pick_media_url(a), "ảnh", true),
+        "image" | "gif" => (pick_media_url(a), PHOTO_LABEL, true),
         "video" => (pick_media_url(a), "video", true),
         "file" => (pick_media_url(a), "tệp", true),
         "voice" => (pick_media_url(a), "giọng nói", true),
@@ -290,7 +323,7 @@ fn original_media_url(raw: &str) -> Option<String> {
 }
 
 fn pick_media_url(a: &api::Attachment) -> String {
-    if a.kind == "video" && a.href.starts_with("https://") {
+    if matches!(a.kind.as_str(), "video" | "image" | "gif") && a.href.starts_with("https://") {
         a.href.clone()
     } else if !a.url.is_empty() {
         a.url.clone()
@@ -482,6 +515,9 @@ fn close_msg_menu(store: &Entity<AppStore>, cx: &mut App) {
     });
 }
 
+const PHOTO_LABEL: &str = "ảnh";
+const SAVE_PHOTO_AS: &str = "save-photo-as";
+
 fn run_msg_action(
     store: &Entity<AppStore>,
     idx: usize,
@@ -551,6 +587,23 @@ fn run_msg_action(
                 chat_actions::copy_text(store.clone(), mm.url, cx);
             }
         }
+        // Mở thư mục chứa bản đã lưu (kiểu file card) — chỉ hiện khi `saved_files`
+        // có bản ghi (menu per-photo sau fix #82 follow-up luôn resolve đúng ảnh).
+        "openfolder" => {
+            if let Some(mm) = media {
+                let album_photo = mm.label == "ảnh" && {
+                    let s = store.read(cx);
+                    let is_group = s.active_thread().is_some_and(|t| t.group);
+                    crate::ui::rows::media_run_for_idx(&s.messages, is_group, idx).len() > 1
+                };
+                if album_photo {
+                    // Cụm ảnh: mở thư mục mới nhất trong saved_files của cả cụm.
+                    chat_actions::open_saved_media_folder(store.clone(), idx, cx);
+                } else if let Some(path) = store.read(cx).saved_files.get(&mm.url).cloned() {
+                    crate::app::reveal_in_folder(&path);
+                }
+            }
+        }
         "save" => {
             chat_actions::download_msg_media(store.clone(), idx, cx);
         }
@@ -607,9 +660,30 @@ pub fn render_message_menu(
         let m = s.messages.get(idx)?.clone();
         let thread = s.active_thread().cloned();
         let is_group = thread.as_ref().map(|t| t.group).unwrap_or(false);
-        let album_len = crate::ui::rows::media_run_for_idx(&s.messages, is_group, idx).len();
+        let run = crate::ui::rows::media_run_for_idx(&s.messages, is_group, idx);
+        let album_len = run.len();
+        // Toàn bộ ảnh trong cụm đã có bản local → thay "Lưu tất cả" bằng "Mở thư mục".
+        let album_all_saved = album_len > 1
+            && run.iter().all(|&i| {
+                s.messages
+                    .get(i)
+                    .and_then(media_menu_of)
+                    .is_some_and(|mm| {
+                        mm.savable
+                            && !mm.url.trim().is_empty()
+                            && s.saved_files
+                                .get(&mm.url)
+                                .is_some_and(|p| !p.trim().is_empty())
+                    })
+            });
         let has_ids = !m.id.is_empty() && !m.cli_id.is_empty();
+        let media = media_menu_of(&m);
+        let has_saved_media = media
+            .as_ref()
+            .map(|mm| s.saved_files.get(&mm.url).is_some_and(|p| !p.is_empty()))
+            .unwrap_or(false);
         let ctx = MenuCtx {
+            album: album_len > 1,
             mine: m.mine,
             system: crate::ui::rows::is_system(&m),
             group: is_group,
@@ -619,7 +693,9 @@ pub fn render_message_menu(
             starred: m.starred,
             hidden: m.hidden,
             has_reactions: !m.reactions.is_empty(),
-            media: media_menu_of(&m),
+            media,
+            has_saved_media,
+            album_all_saved,
             poll: poll_of_msg(&m),
         };
         (
@@ -664,16 +740,8 @@ pub fn render_message_menu(
 
     for flag in &items {
         let st = store.clone();
-        let st_h = store.clone();
-        let close_more_hover = move |hovered: &bool, _w: &mut Window, cx: &mut App| {
-            if *hovered && st_h.read(cx).menu_more {
-                st_h.update(cx, |s, cx| {
-                    s.menu_more = false;
-                    cx.notify();
-                });
-            }
-        };
-
+        // Không đóng/mở submenu theo hover để tránh flicker khi di chuột qua các hàng;
+        // submenu chỉ mở/đóng khi click "Tuỳ chọn khác" hoặc click ra ngoài.
         match *flag {
             "reply" => {
                 panel = panel.child(ctx_row(
@@ -684,7 +752,7 @@ pub fn render_message_menu(
                     false,
                     false,
                     pal,
-                    Some(Box::new(close_more_hover)),
+                    None,
                     move |_, cx| run_msg_action(&st, idx, "reply", mx as f64, my as f64, cx),
                 ));
             }
@@ -702,7 +770,7 @@ pub fn render_message_menu(
                     false,
                     false,
                     pal,
-                    Some(Box::new(close_more_hover)),
+                    None,
                     move |_, cx| run_msg_action(&st, idx, "copy", mx as f64, my as f64, cx),
                 ));
             }
@@ -715,7 +783,7 @@ pub fn render_message_menu(
                     false,
                     false,
                     pal,
-                    Some(Box::new(close_more_hover)),
+                    None,
                     move |_, cx| run_msg_action(&st, idx, "react", mx as f64, my as f64, cx),
                 ));
             }
@@ -728,7 +796,7 @@ pub fn render_message_menu(
                     false,
                     false,
                     pal,
-                    Some(Box::new(close_more_hover)),
+                    None,
                     move |_, cx| run_msg_action(&st, idx, "forward", mx as f64, my as f64, cx),
                 ));
             }
@@ -741,7 +809,7 @@ pub fn render_message_menu(
                     false,
                     false,
                     pal,
-                    Some(Box::new(close_more_hover)),
+                    None,
                     move |_, cx| run_msg_action(&st, idx, "select", mx as f64, my as f64, cx),
                 ));
             }
@@ -755,47 +823,45 @@ pub fn render_message_menu(
                     false,
                     false,
                     pal,
-                    Some(Box::new(close_more_hover)),
+                    None,
                     move |_, cx| {
                         close_msg_menu(&st, cx);
                         social_actions::poll_copy_new(st.clone(), poll.clone(), cx);
                     },
                 ));
             }
-            "open" => {
-                let media_lbl = match ctx.media.as_ref().map(|mm| mm.label) {
-                    Some("ảnh") => t(lang, "ảnh", "photo"),
-                    Some("video") => t(lang, "video", "video"),
-                    Some("tệp") => t(lang, "tệp", "file"),
-                    Some("sticker") => t(lang, "sticker", "sticker"),
-                    Some("giọng nói") => t(lang, "giọng nói", "voice message"),
-                    Some("liên kết") => t(lang, "liên kết", "link"),
-                    _ => t(lang, "media", "media"),
-                };
-                panel = panel.child(ctx_row(
-                    "mctx-open",
-                    IconKind::ExternalLink,
-                    format!("{} {media_lbl}", t(lang, "Mở", "Open")),
-                    false,
-                    false,
-                    false,
-                    pal,
-                    Some(Box::new(close_more_hover)),
-                    move |_, cx| run_msg_action(&st, idx, "open", mx as f64, my as f64, cx),
-                ));
-            }
-            "copylink" => {
-                panel = panel.child(ctx_row(
-                    "mctx-copylink",
-                    IconKind::Link,
-                    t(lang, "Copy liên kết", "Copy link"),
-                    false,
-                    false,
-                    false,
-                    pal,
-                    Some(Box::new(close_more_hover)),
-                    move |_, cx| run_msg_action(&st, idx, "copylink", mx as f64, my as f64, cx),
-                ));
+            SAVE_PHOTO_AS => {
+                if let Some(photo) = ctx.media.clone() {
+                    let album = ctx.album;
+                    panel = panel.child(ctx_row(
+                        SAVE_PHOTO_AS,
+                        IconKind::Download,
+                        if album {
+                            t(lang, "Lưu cả cụm vào thư mục…", "Save all to folder…")
+                        } else {
+                            t(lang, "Lưu ảnh này thành…", "Save this image as…")
+                        },
+                        false,
+                        false,
+                        false,
+                        pal,
+                        None,
+                        move |_, cx| {
+                            close_msg_menu(&st, cx);
+                            if album {
+                                // Cụm ảnh: chọn folder rồi lưu TOÀN BỘ cụm vào đó.
+                                chat_actions::save_album_to_folder(st.clone(), idx, cx);
+                            } else {
+                                chat_actions::download_file_save_as(
+                                    st.clone(),
+                                    photo.url.clone(),
+                                    photo.name.clone(),
+                                    cx,
+                                );
+                            }
+                        },
+                    ));
+                }
             }
             "save" => {
                 let save_lbl = if album_len > 1 {
@@ -815,42 +881,21 @@ pub fn render_message_menu(
                     false,
                     false,
                     pal,
-                    Some(Box::new(close_more_hover)),
+                    None,
                     move |_, cx| run_msg_action(&st, idx, "save", mx as f64, my as f64, cx),
                 ));
             }
-            "pin" => {
+            "openfolder" => {
                 panel = panel.child(ctx_row(
-                    "mctx-pin",
-                    IconKind::Pin,
-                    t(lang, "Ghim tin nhắn", "Pin message"),
+                    "mctx-openfolder",
+                    IconKind::Folder,
+                    t(lang, "Mở trong thư mục", "Show in folder"),
                     false,
                     false,
                     false,
                     pal,
-                    Some(Box::new(close_more_hover)),
-                    move |_, cx| run_msg_action(&st, idx, "pin", mx as f64, my as f64, cx),
-                ));
-            }
-            "star" => {
-                panel = panel.child(ctx_row(
-                    "mctx-star",
-                    if ctx.starred {
-                        IconKind::StarFilled
-                    } else {
-                        IconKind::Star
-                    },
-                    if ctx.starred {
-                        t(lang, "Bỏ đánh dấu", "Unstar message")
-                    } else {
-                        t(lang, "Đánh dấu tin nhắn", "Star message")
-                    },
-                    false,
-                    false,
-                    false,
-                    pal,
-                    Some(Box::new(close_more_hover)),
-                    move |_, cx| run_msg_action(&st, idx, "star", mx as f64, my as f64, cx),
+                    None,
+                    move |_, cx| run_msg_action(&st, idx, "openfolder", mx as f64, my as f64, cx),
                 ));
             }
             "remind" => {
@@ -862,7 +907,7 @@ pub fn render_message_menu(
                     false,
                     false,
                     pal,
-                    Some(Box::new(close_more_hover)),
+                    None,
                     move |_, cx| run_msg_action(&st, idx, "remind", mx as f64, my as f64, cx),
                 ));
             }
@@ -875,21 +920,8 @@ pub fn render_message_menu(
                     false,
                     false,
                     pal,
-                    Some(Box::new(close_more_hover)),
+                    None,
                     move |_, cx| run_msg_action(&st, idx, "todo", mx as f64, my as f64, cx),
-                ));
-            }
-            "viewreact" => {
-                panel = panel.child(ctx_row(
-                    "mctx-viewreact",
-                    IconKind::Heart,
-                    t(lang, "Xem cảm xúc", "View reactions"),
-                    false,
-                    false,
-                    false,
-                    pal,
-                    Some(Box::new(close_more_hover)),
-                    move |_, cx| run_msg_action(&st, idx, "viewreact", mx as f64, my as f64, cx),
                 ));
             }
             "detail" => {
@@ -901,12 +933,11 @@ pub fn render_message_menu(
                     false,
                     false,
                     pal,
-                    Some(Box::new(close_more_hover)),
+                    None,
                     move |_, cx| run_msg_action(&st, idx, "detail", mx as f64, my as f64, cx),
                 ));
             }
             "more" => {
-                let st_mo = store.clone();
                 let st_mc = store.clone();
                 panel = panel.child(ctx_row(
                     "mctx-more",
@@ -916,14 +947,7 @@ pub fn render_message_menu(
                     true,
                     more_open,
                     pal,
-                    Some(Box::new(move |hovered, _, cx| {
-                        if *hovered && !st_mo.read(cx).menu_more {
-                            st_mo.update(cx, |s, cx| {
-                                s.menu_more = true;
-                                cx.notify();
-                            });
-                        }
-                    })),
+                    None,
                     move |_, cx| {
                         st_mc.update(cx, |s, cx| {
                             s.menu_more = !s.menu_more;
@@ -964,7 +988,7 @@ pub fn render_message_menu(
                     false,
                     false,
                     pal,
-                    Some(Box::new(close_more_hover)),
+                    None,
                     move |_, cx| run_msg_action(&st, idx, "hidemsg", mx as f64, my as f64, cx),
                 ));
             }
@@ -986,7 +1010,7 @@ pub fn render_message_menu(
                     false,
                     false,
                     pal,
-                    Some(Box::new(close_more_hover)),
+                    None,
                     move |_, cx| run_msg_action(&st, idx, "delete", mx as f64, my as f64, cx),
                 ));
             }
@@ -1026,6 +1050,75 @@ pub fn render_message_menu(
                         pal,
                         None,
                         move |_, cx| run_msg_action(&st, idx, "savedoc", mx as f64, my as f64, cx),
+                    ));
+                }
+                "open" => {
+                    let media_lbl = match ctx.media.as_ref().map(|mm| mm.label) {
+                        Some("ảnh") => t(lang, "ảnh", "photo"),
+                        Some("video") => t(lang, "video", "video"),
+                        Some("tệp") => t(lang, "tệp", "file"),
+                        Some("sticker") => t(lang, "sticker", "sticker"),
+                        Some("giọng nói") => t(lang, "giọng nói", "voice message"),
+                        Some("liên kết") => t(lang, "liên kết", "link"),
+                        _ => t(lang, "media", "media"),
+                    };
+                    sub_panel = sub_panel.child(ctx_row(
+                        "mctx-sub-open",
+                        IconKind::ExternalLink,
+                        format!("{} {media_lbl}", t(lang, "Mở", "Open")),
+                        false,
+                        false,
+                        false,
+                        pal,
+                        None,
+                        move |_, cx| run_msg_action(&st, idx, "open", mx as f64, my as f64, cx),
+                    ));
+                }
+                "copylink" => {
+                    sub_panel = sub_panel.child(ctx_row(
+                        "mctx-sub-copylink",
+                        IconKind::Link,
+                        t(lang, "Copy liên kết", "Copy link"),
+                        false,
+                        false,
+                        false,
+                        pal,
+                        None,
+                        move |_, cx| run_msg_action(&st, idx, "copylink", mx as f64, my as f64, cx),
+                    ));
+                }
+                "pin" => {
+                    sub_panel = sub_panel.child(ctx_row(
+                        "mctx-sub-pin",
+                        IconKind::Pin,
+                        t(lang, "Ghim tin nhắn", "Pin message"),
+                        false,
+                        false,
+                        false,
+                        pal,
+                        None,
+                        move |_, cx| run_msg_action(&st, idx, "pin", mx as f64, my as f64, cx),
+                    ));
+                }
+                "star" => {
+                    sub_panel = sub_panel.child(ctx_row(
+                        "mctx-sub-star",
+                        if ctx.starred {
+                            IconKind::StarFilled
+                        } else {
+                            IconKind::Star
+                        },
+                        if ctx.starred {
+                            t(lang, "Bỏ đánh dấu", "Unstar message")
+                        } else {
+                            t(lang, "Đánh dấu tin nhắn", "Star message")
+                        },
+                        false,
+                        false,
+                        false,
+                        pal,
+                        None,
+                        move |_, cx| run_msg_action(&st, idx, "star", mx as f64, my as f64, cx),
                     ));
                 }
                 "remind" => {
@@ -3390,6 +3483,73 @@ mod tests {
     use super::*;
 
     #[test]
+    fn album_menu_keeps_save_all_and_offers_the_selected_original_photo() {
+        let msg = api::Message {
+            attachment: Some(api::Attachment {
+                kind: "image".into(),
+                url: "https://example.com/thumb.jpg".into(),
+                href: "https://example.com/second.jpg".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let media = media_menu_of(&msg).unwrap();
+        assert_eq!(media.url, "https://example.com/second.jpg");
+        let mut ctx = MenuCtx { media: Some(media), ..Default::default() };
+        assert!(menu_items(&ctx).contains(&SAVE_PHOTO_AS));
+        assert!(!menu_items(&ctx).contains(&"save"));
+        ctx.album = true;
+        assert!(menu_items(&ctx).windows(2).any(|pair| pair == [SAVE_PHOTO_AS, "save"]));
+    }
+
+    #[test]
+    fn media_menu_replaces_download_with_open_folder_when_saved() {
+        let msg = api::Message {
+            attachment: Some(api::Attachment {
+                kind: "image".into(),
+                url: "https://example.com/thumb.jpg".into(),
+                href: "https://example.com/original.jpg".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let media = media_menu_of(&msg).unwrap();
+
+        // Ảnh đơn chưa lưu: chỉ Save-As, chưa có Mở thư mục.
+        let ctx = MenuCtx {
+            media: Some(media.clone()),
+            ..Default::default()
+        };
+        let items = menu_items(&ctx);
+        assert!(items.contains(&SAVE_PHOTO_AS));
+        assert!(!items.contains(&"openfolder"));
+        assert!(!items.contains(&"save"));
+
+        // Ảnh đơn đã lưu: chỉ Mở thư mục, bỏ Save-As.
+        let ctx = MenuCtx {
+            media: Some(media.clone()),
+            has_saved_media: true,
+            ..Default::default()
+        };
+        let items = menu_items(&ctx);
+        assert!(items.contains(&"openfolder"));
+        assert!(!items.contains(&SAVE_PHOTO_AS));
+
+        // Album đã lưu hết: "Lưu tất cả" đổi thành Mở thư mục, vẫn giữ Save-As ảnh click.
+        let ctx = MenuCtx {
+            media: Some(media),
+            has_saved_media: true,
+            album: true,
+            album_all_saved: true,
+            ..Default::default()
+        };
+        let items = menu_items(&ctx);
+        assert!(items.contains(&"openfolder"));
+        assert!(!items.contains(&"save"));
+        assert!(items.contains(&SAVE_PHOTO_AS));
+    }
+
+    #[test]
     fn quick_bar_expanded_h_accounts_for_all_rows() {
         let h8 = quick_bar_expanded_h(8);
         let h1 = quick_bar_expanded_h(1);
@@ -3413,17 +3573,21 @@ mod tests {
             ..Default::default()
         };
         let items = menu_items(&ctx);
-        for req in [
-            "copy", "forward", "select", "pin", "star", "detail", "more", "hidemsg",
-        ] {
+        for req in ["copy", "forward", "select", "detail", "more", "hidemsg"] {
             assert!(items.contains(&req), "missing {req}");
         }
         assert_eq!(items.last().copied(), Some("hidemsg"));
         assert!(!items.contains(&"delete"), "delete moved to more submenu");
+        // Menu chính gọn: open/copylink/pin/star/viewreact chuyển vào submenu "Tuỳ chọn khác".
+        for moved in ["open", "copylink", "pin", "star", "viewreact"] {
+            assert!(!items.contains(&moved), "{moved} should move to more submenu");
+        }
         for dedup in ["reply", "react"] {
             assert!(!items.contains(&dedup), "should not duplicate {dedup}");
         }
         let more = more_items(&ctx);
+        assert!(more.contains(&"pin"));
+        assert!(more.contains(&"star"));
         assert!(more.contains(&"remind"));
         assert!(more.contains(&"trashmsg"));
         assert!(more.contains(&"delete"));
@@ -3437,6 +3601,7 @@ mod tests {
             ..Default::default()
         };
         assert!(!menu_items(&oa_ctx).contains(&"pin"));
+        assert!(!more_items(&oa_ctx).contains(&"pin"));
         assert!(!menu_items(&oa_ctx).contains(&"forward"));
         assert!(menu_items(&oa_ctx).contains(&"hidemsg"));
         assert!(more_items(&oa_ctx).contains(&"delete"));

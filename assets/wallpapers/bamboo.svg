@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="48" height="36" viewBox="0 0 1200 900">
+  <defs>
+    <path id="leaf" d="M0 0Q83-41 162 24C109 0 58 40 0 0Z"/>
+    <g id="sprig">
+      <path fill="none" stroke="currentColor" stroke-width="3" d="M0 0Q182 21 339 138M100 22Q148 45 188 130M225 71Q256 70 301 52"/>
+      <use href="#leaf" transform="translate(52 10) rotate(-15) scale(.94 .76)"/>
+      <use href="#leaf" transform="translate(88 19) rotate(55)"/>
+      <use href="#leaf" transform="translate(146 64) rotate(65) scale(1.14 1)"/>
+      <use href="#leaf" transform="translate(154 78) rotate(29) scale(.84)"/>
+      <use href="#leaf" transform="translate(181 50) rotate(36) scale(.7)"/>
+      <use href="#leaf" transform="translate(258 65) rotate(-26) scale(.81)"/>
+      <use href="#leaf" transform="translate(279 100) rotate(48)"/>
+      <use href="#leaf" transform="translate(290 106) rotate(16) scale(1.12 .9)"/>
+      <use href="#leaf" transform="translate(316 121) rotate(2) scale(.84)"/>
+    </g>
+    <pattern id="paper" patternUnits="userSpaceOnUse" width="43" height="39">
+      <path stroke="#ac9365" stroke-width="1" d="M0 6H43M0 21H43M0 31H43M4 0V39M19 0V39M36 0V39" opacity=".12"/>
+    </pattern>
+  </defs>
+  <path fill="#f3e9d1" d="M0 0H1200V900H0Z"/>
+  <circle fill="#ecce9b" cx="740" cy="467" r="262"/>
+  <circle fill="none" stroke="#bf8e56" stroke-width="2" cx="740" cy="467" r="278"/>
+  <g color="#71885d" fill="#849563" opacity=".36">
+    <use href="#sprig" transform="translate(1240 223) scale(-1.24 1.24)"/>
+    <use href="#sprig" transform="translate(154 818) rotate(-40) scale(1.08)"/>
+    <use href="#sprig" transform="translate(82 -29) rotate(7) scale(1.3)"/>
+  </g>
+  <path stroke="#52624a" stroke-width="42" d="M32-30L84 246M85 253L152 562M154 570L220 917"/>
+  <path stroke="#889468" stroke-width="12" d="M48-30L100 246M101 253L168 562M170 570L236 917"/>
+  <g color="#374f42" fill="#374f42">
+    <use href="#sprig" transform="translate(87 254) rotate(-21) scale(.94)"/>
+    <use href="#sprig" transform="translate(150 563) rotate(-37) scale(.74)"/>
+    <use href="#sprig" transform="translate(85 249) rotate(39) scale(.62)"/>
+    <use href="#sprig" transform="translate(1250 546) scale(-.96 .96) rotate(-22)"/>
+    <use href="#sprig" transform="translate(1242 572) scale(-.69 .69) rotate(27)"/>
+  </g>
+  <path fill="url(#paper)" d="M0 0H1200V900H0Z"/>
+</svg>

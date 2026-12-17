@@ -13,9 +13,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use gpui::prelude::*;
+use crate::ui::zoom::{logical, px};
 use gpui::{
     AnyElement, App, AsyncApp, Context, Entity, FontWeight, ListAlignment, ListState, MouseButton,
-    Render, SharedString, Subscription, Window, div, list, px,
+    Render, SharedString, Subscription, Window, div, list,
 };
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::tooltip::Tooltip;
@@ -109,6 +110,11 @@ impl ContactManagerModalView {
         });
 
         let mut subs = Vec::new();
+        subs.push(cx.subscribe(&store, |this, _, event, _| {
+            if matches!(event, crate::app::AppEvent::ZoomChanged) {
+                this.list_state.remeasure();
+            }
+        }));
         subs.push(cx.observe_in(&store, window, |this, store, window, cx| {
             let mode = store.read(cx).contact_manager_open;
             if mode != this.was_mode {
@@ -618,8 +624,8 @@ impl Render for ContactManagerModalView {
         let selected_count = self.selected.len();
 
         let vp = window.viewport_size();
-        let modal_w = (f32::from(vp.width) - 48.0).clamp(520.0, 740.0);
-        let modal_h = (f32::from(vp.height) - 56.0).clamp(440.0, 680.0);
+        let modal_w = (logical(vp.width) - 48.0).clamp(520.0, 740.0);
+        let modal_h = (logical(vp.height) - 56.0).clamp(440.0, 680.0);
 
         // --- Header bo tròn 2 góc trên ---
         let header = div()

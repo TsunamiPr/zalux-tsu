@@ -198,26 +198,33 @@ mod tests {
 
     #[test]
     fn data_dir_respects_xdg_and_home() {
+        #[cfg(windows)]
+        let (abs_xdg, home) = (r"C:\opt\data", r"C:\Users\u");
+        #[cfg(not(windows))]
+        let (abs_xdg, home) = ("/opt/data", "/home/u");
+
+        let home_share = PathBuf::from(home).join(".local/share");
+
         // XDG absolute thắng.
         assert_eq!(
-            data_dir_from(Some("/opt/data"), Some("/home/u")),
-            Some(PathBuf::from("/opt/data"))
+            data_dir_from(Some(abs_xdg), Some(home)),
+            Some(PathBuf::from(abs_xdg))
         );
         // XDG relative → bỏ, rớt về HOME.
         assert_eq!(
-            data_dir_from(Some("relative"), Some("/home/u")),
-            Some(PathBuf::from("/home/u/.local/share"))
+            data_dir_from(Some("relative"), Some(home)),
+            Some(home_share.clone())
         );
         // XDG rỗng → HOME.
         assert_eq!(
-            data_dir_from(Some("   "), Some("/home/u")),
-            Some(PathBuf::from("/home/u/.local/share"))
+            data_dir_from(Some("   "), Some(home)),
+            Some(home_share)
         );
         // Không HOME → None (bỏ qua cài, không panic).
         assert_eq!(data_dir_from(None, None), None);
         assert_eq!(
-            data_dir_from(Some("/opt/data"), None),
-            Some(PathBuf::from("/opt/data"))
+            data_dir_from(Some(abs_xdg), None),
+            Some(PathBuf::from(abs_xdg))
         );
     }
 

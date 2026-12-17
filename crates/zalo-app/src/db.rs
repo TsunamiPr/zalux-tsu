@@ -1,5 +1,7 @@
 //! Kho lưu trữ SQLCipher cục bộ: lược đồ bảng, chỉ mục FTS5 tiếng Việt và truy vấn tin nhắn.
 
+pub mod wallpaper;
+
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -34,6 +36,11 @@ pub struct ThreadInteractionStat {
     pub last_ts: i64,
     pub first_ts: i64,
     pub last_my_ts: i64,
+}
+
+pub(crate) struct ThreadDeleteCutoff {
+    row_id: i64,
+    preview_ts: i64,
 }
 
 #[derive(Clone)]
@@ -3014,33 +3021,6 @@ fn merge_call_content(old: &str, new: &str) -> String {
         )
     }
 
-    /// Ghi đè giờ của tin đã lưu bằng giờ máy chủ. Tin tự gửi được lưu tạm theo đồng hồ máy
-    /// này, lệch với giờ mà người nhận thấy. CHỈ gọi với `ts` đến từ máy chủ (WS / lịch sử).
-    /// Trả `true` nếu có tin được sửa.
-    pub fn adopt_server_ts(&self, thread_id: &str, msg_id: Option<&str>, ts: i64) -> bool {
-        let Some(mid) = valid_msg_id(msg_id) else {
-            return false;
-        };
-        // Chỉ nhận mốc mili-giây hợp lý, tránh ghi đè bằng 0 hoặc giá trị tính theo giây.
-        if ts < 1_000_000_000_000 {
-            return false;
-        }
-        let Ok(conn) = self.lock() else {
-            return false;
-        };
-        let changed = conn
-            .execute(
-                "UPDATE messages SET ts = ?1 WHERE thread_id = ?2 AND msg_id = ?3 AND ts <> ?1",
-                rusqlite::params![ts, thread_id, mid],
-            )
-            .unwrap_or(0);
-        let _ = conn.execute(
-            "UPDATE conversations SET last_ts = ?1 WHERE id = ?2 AND last_msg_id = ?3 AND last_ts <> ?1",
-            rusqlite::params![ts, thread_id, mid],
-        );
-        changed > 0
-    }
-
     #[allow(clippy::too_many_arguments)]
     fn cache_message_inner(
         &self,
@@ -5865,18 +5845,50 @@ fn merge_call_content(old: &str, new: &str) -> String {
         repair_synced_message_labels_in_conn(&conn)
     }
 
-    /// Xoá hội thoại cục bộ (sau khi gọi API `deleteconver` thành công).
-    pub fn delete_thread_local(&self, thread_id: &str) {
-        let tid = thread_id.trim();
-        if tid.is_empty() {
-            return;
+    /// Chụp mốc AUTOINCREMENT trước khi gọi API để giữ cả tin đến sau có cùng timestamp.
+    pub(crate) fn thread_delete_cutoff(&self, tid: &str) -> Result<ThreadDeleteCutoff, String> {
+        self.with_read(|conn| {
+            conn.query_row(
+                "SELECT COALESCE((SELECT MAX(id) FROM messages), 0),
+                        COALESCE((SELECT last_ts FROM conversations WHERE id = ?1), 0)",
+                [tid],
+                |r| {
+                    Ok(ThreadDeleteCutoff {
+                        row_id: r.get(0)?,
+                        preview_ts: r.get(1)?,
+                    })
+                },
+            )
+            .map_err(|e| e.to_string())
+        })?
+    }
+
+    /// Chỉ xoá phần lịch sử có trước yêu cầu `deleteconver` đã thành công.
+    pub(crate) fn delete_thread_local(
+        &self,
+        tid: &str,
+        cutoff: ThreadDeleteCutoff,
+        db_gen: u64,
+    ) -> Result<(), String> {
+        let mut conn = self.lock()?;
+        if self.current_db_gen() != db_gen {
+            return Err("phiên đã thay đổi".into());
         }
-        let Ok(mut conn) = self.lock() else { return };
-        if let Ok(tx) = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) {
-            let _ = tx.execute("DELETE FROM messages WHERE thread_id = ?1", rusqlite::params![tid]);
-            let _ = tx.execute("DELETE FROM conversations WHERE id = ?1", rusqlite::params![tid]);
-            let _ = tx.commit();
-        };
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
+        tx.execute(
+            "DELETE FROM messages WHERE thread_id = ?1 AND id <= ?2",
+            rusqlite::params![tid, cutoff.row_id],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.execute(
+            "DELETE FROM conversations WHERE id = ?1 AND last_ts <= ?2
+             AND NOT EXISTS (SELECT 1 FROM messages WHERE thread_id = ?1)",
+            rusqlite::params![tid, cutoff.preview_ts],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())
     }
 
     /// Cờ trạng thái hội thoại (ẩn/tắt thông báo/ghim/số chưa đọc). `None`
@@ -6736,6 +6748,7 @@ fn merge_call_content(old: &str, new: &str) -> String {
         let _ = conn.execute("INSERT INTO messages_fts(messages_fts) VALUES('delete-all')", []);
         conn.execute("DELETE FROM settings", [])
             .map_err(|e| e.to_string())?;
+        let wallpaper_result = self.wipe_wallpapers();
         let _ = conn.execute("DELETE FROM conversations", []);
         let _ = conn.execute("DELETE FROM conv_msg_status", []);
         let _ = conn.execute("DELETE FROM user_names", []);
@@ -6752,7 +6765,7 @@ fn merge_call_content(old: &str, new: &str) -> String {
         if let Ok(mut tg) = self.trashed_or_hidden_ids.lock() {
             tg.clear();
         }
-        Ok(())
+        wallpaper_result
     }
 
     /// Gộp đơn điệu watermark `seen_msg_id` / `deliver_msg_id` của 1 người nhận trong hội thoại.
@@ -7890,9 +7903,23 @@ fn merge_call_content(old: &str, new: &str) -> String {
         }
     }
 
-    /// Liệt kê toàn bộ tệp cục bộ của tài khoản hiện tại (phục vụ thống kê dung lượng, đọc qua `bg_read_conn`).
+    /// Xoá entry cache hỏng trong `local_files` (#84): file rác/0-byte đã được ghi
+    /// chỉ mục trước đây sẽ được bỏ khỏi chỉ mục để `save_for_thread` tải lại.
+    pub fn delete_local_file_entry(&self, file_key: &str) {
+        if file_key.trim().is_empty() {
+            return;
+        }
+        let Ok(conn) = self.lock() else {
+            return;
+        };
+        let _ = conn.execute("DELETE FROM local_files WHERE file_key = ?1", [file_key]);
+    }
+
+    /// Liệt kê toàn bộ tệp cục bộ của tài khoản hiện tại (phục vụ thống kê dung lượng).
+    /// Ưu tiên `try_lock` trên `bg_read_conn` để không bao giờ bị kẹt chờ tác vụ nền nặng
+    /// (vd `backfill_cached_sender_names`), fallback sang `read_conn` (bảng `local_files` nhỏ, < 1ms).
     pub fn list_local_files(&self) -> Vec<LocalFileRow> {
-        self.with_bg_read(|conn| {
+        let query = |conn: &rusqlite::Connection| -> Vec<LocalFileRow> {
             let Ok(mut stmt) = conn.prepare_cached(
                 "SELECT file_key, thread_id, msg_id, kind, file_name, local_path, size_bytes, downloaded_at, last_accessed_at
                  FROM local_files ORDER BY downloaded_at DESC",
@@ -7915,8 +7942,13 @@ fn merge_call_content(old: &str, new: &str) -> String {
                 return Vec::new();
             };
             rows.flatten().collect()
-        })
-        .unwrap_or_default()
+        };
+        if let Ok(bg) = self.bg_read_conn.try_lock() {
+            if let Some(bc) = bg.as_ref() {
+                return query(bc);
+            }
+        }
+        self.with_read(query).unwrap_or_default()
     }
 
     /// Xoá chỉ mục tệp cục bộ theo danh sách hội thoại + phạm vi (`None` = tất cả,
@@ -9429,6 +9461,68 @@ mod tests {
         db.remember_group("", "rác", "", 1);
         db.remember_group("0", "rác", "", 1);
         assert!(db.conversations().iter().all(|r| r.name != "rác"));
+    }
+
+    fn cache_oa(db: &Db, id: &str, ts: i64) {
+        assert!(db.cache_message("oa1", "them", "OA", id, ts, Some(id), None, "webchat", ""));
+        db.update_conversation_last("oa1", "oa", id, "webchat", ts, id, "");
+    }
+
+    #[test]
+    fn thread_delete_keeps_arrivals_and_preview_after_reopen() {
+        let dir = TempDir::new("delete-arrival");
+        let db = Db::open_for_account(&dir.0, "1001").unwrap();
+        cache_oa(&db, "100", 1000);
+        let cutoff = db.thread_delete_cutoff("oa1").unwrap();
+        cache_oa(&db, "101", 1000);
+        db.delete_thread_local("oa1", cutoff, db.current_db_gen())
+            .unwrap();
+        drop(db);
+
+        let db = Db::open_for_account(&dir.0, "1001").unwrap();
+        let history = db.history("oa1", None, None, 10).unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0]["msgId"], "101");
+        assert_eq!(db.conversations()[0].last_msg_id, "101");
+        let cutoff = db.thread_delete_cutoff("oa1").unwrap();
+        db.delete_thread_local("oa1", cutoff, db.current_db_gen())
+            .unwrap();
+        assert!(db.history("oa1", None, None, 10).unwrap().is_empty());
+        assert!(db.conversations().is_empty());
+    }
+
+    #[test]
+    fn thread_delete_rolls_back_when_preview_delete_fails() {
+        let dir = TempDir::new("delete-rollback");
+        let db = Db::open_for_account(&dir.0, "1001").unwrap();
+        cache_oa(&db, "100", 1000);
+        let cutoff = db.thread_delete_cutoff("oa1").unwrap();
+        db.lock()
+            .unwrap()
+            .execute_batch(
+                "CREATE TEMP TRIGGER fail_delete BEFORE DELETE ON conversations
+             BEGIN SELECT RAISE(ABORT, 'cannot remove preview'); END;",
+            )
+            .unwrap();
+        let err = db
+            .delete_thread_local("oa1", cutoff, db.current_db_gen())
+            .unwrap_err();
+        assert!(err.contains("cannot remove preview"));
+        assert_eq!(db.history("oa1", None, None, 10).unwrap().len(), 1);
+        assert_eq!(db.conversations()[0].last_msg_id, "100");
+    }
+
+    #[test]
+    fn thread_delete_rejects_account_switch() {
+        let dir = TempDir::new("delete-switch");
+        let db = Db::open_for_account(&dir.0, "1001").unwrap();
+        cache_oa(&db, "100", 1000);
+        let generation = db.current_db_gen();
+        let cutoff = db.thread_delete_cutoff("oa1").unwrap();
+        db.switch_account(&dir.0, "1002").unwrap();
+        cache_oa(&db, "200", 1000);
+        assert!(db.delete_thread_local("oa1", cutoff, generation).is_err());
+        assert_eq!(db.history("oa1", None, None, 1).unwrap()[0]["msgId"], "200");
     }
 
     #[test]
@@ -11094,6 +11188,61 @@ mod tests {
     }
 
     #[test]
+    fn wallpaper_scopes_reset_wipe_and_account_switch() {
+        let dir = TempDir::new("wallpaper");
+        let db = Db::open_for_account(&dir.0, "1001").unwrap();
+        let g = db.current_db_gen();
+        let thread = Some("default");
+        let shared = Some((b"shared".as_slice(), wallpaper::Effects::default()));
+        let other = Some((b"chat".as_slice(), wallpaper::Effects::default()));
+        let root = dir.0.join("accounts/1001/wallpapers");
+        db.set_wallpaper("1001", g, None, shared).unwrap();
+        db.set_wallpaper("1001", g, thread, shared).unwrap();
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
+        let meta = db.setting("chat_wallpaper:default").unwrap();
+        assert!(meta.len() < 200 && !meta.contains("jpeg"));
+        db.set_wallpaper("1001", g, thread, other).unwrap();
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 2);
+        assert_eq!(db.wallpaper("1001", g, thread).unwrap().unwrap().0, b"chat");
+        assert_eq!(db.wallpaper("1001", g, Some("other")).unwrap(), None);
+        db.set_wallpaper("1001", g, thread, None).unwrap();
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
+        assert_eq!(db.wallpaper("1001", g, thread).unwrap(), None);
+        assert_eq!(db.wallpaper("1001", g, None).unwrap().unwrap().0, b"shared");
+        db.switch_account(&dir.0, "2002").unwrap();
+        let next = db.current_db_gen();
+        assert!(db.wallpaper("1001", next, None).is_err());
+        assert!(db.set_wallpaper("2002", g, thread, other).is_err());
+        assert_eq!(db.wallpaper("2002", next, None).unwrap(), None);
+        db.set_wallpaper("2002", next, thread, other).unwrap();
+        db.wipe_all().unwrap();
+        assert_eq!(db.wallpaper("2002", next, thread).unwrap(), None);
+        assert!(!dir.0.join("accounts/2002/wallpapers").exists());
+        assert!(root.is_dir());
+        db.switch_account(&dir.0, "1001").unwrap();
+        assert_eq!(db.wallpaper("1001", db.current_db_gen(), None).unwrap().unwrap().0, b"shared");
+    }
+
+    #[test]
+    fn wallpaper_migrates_legacy_and_keeps_previous_file_on_failed_save() {
+        let dir = TempDir::new("wallpaper-legacy");
+        let db = Db::open_for_account(&dir.0, "123").unwrap();
+        let g = db.current_db_gen();
+        let key = "chat_wallpaper:default";
+        db.set_setting(key, r#"{"jpeg":"YWJj","effects":{"opacity":60,"brightness":0,"blur":4}}"#);
+        let (bytes, effects) = db.wallpaper("123", g, None).unwrap().unwrap();
+        assert_eq!(bytes, b"abc");
+        assert_eq!(effects.blur, 4);
+        assert!(!db.setting(key).unwrap().contains("jpeg"));
+        db.lock().unwrap().execute_batch(
+            "CREATE TRIGGER fail_wall BEFORE UPDATE ON settings BEGIN SELECT RAISE(ABORT,'error'); END"
+        ).unwrap();
+        assert!(db.set_wallpaper("123", g, None, Some((b"other", effects))).is_err());
+        assert_eq!(db.wallpaper("123", g, None).unwrap().unwrap().0, b"abc");
+        assert_eq!(std::fs::read_dir(dir.0.join("accounts/123/wallpapers")).unwrap().count(), 1);
+    }
+
+    #[test]
     fn crit_02_account_owner_uid_and_db_gen_advance_across_switches() {
         let dir = TempDir::new("crit02-owner-gen");
         let plain = Db::open(&dir.0.join("plain.db")).expect("open plain");
@@ -12248,25 +12397,4 @@ mod tests {
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0]["msg_id"], "m_ht");
     }
-
-    #[test]
-    fn server_ts_replaces_local_clock_ts() {
-        let dir = std::env::temp_dir().join(format!("zalux-ts-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let db = Db::open(&dir).unwrap();
-        let local = 1_800_000_600_000; // đồng hồ máy nhanh 10 phút
-        let server = 1_800_000_000_000;
-        db.cache_message("u1", "me", "", "chào", local, Some("m1"), Some("c1"), "webchat", "");
-        db.update_conversation_last("u1", "user", "chào", "webchat", local, "m1", "c1");
-        // Bản echo trùng msgId không tự đổi giờ.
-        db.cache_message("u1", "me", "", "chào", server, Some("m1"), None, "webchat", "");
-        assert!(!db.adopt_server_ts("u1", Some("m1"), 0));
-        assert!(db.adopt_server_ts("u1", Some("m1"), server));
-        assert!(!db.adopt_server_ts("u1", Some("m1"), server));
-        let row = db.conversations().into_iter().find(|r| r.id == "u1").unwrap();
-        assert_eq!(row.last_ts, server);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
 }

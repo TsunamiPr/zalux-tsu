@@ -303,6 +303,9 @@ impl AppCore {
         {
             Ok(p) => Ok(p),
             Err(e) => {
+                // Lỗi có thể do phiên hết hạn (`Coded{600}: zpw_sek bị thiếu hoặc không đúng`)
+                // -> validate & force_logout về màn QR thay vì nằm trong shell "không gửi được" (#79).
+                self.note_session_error_if_auth(&e);
                 eprintln!(
                     "[chat] get-last-msgs lỗi ({e}) -> thử lại với threadIdLocalMsgId rỗng"
                 );
@@ -318,6 +321,7 @@ impl AppCore {
                 {
                     Ok(p) => Ok(p),
                     Err(e2) => {
+                        self.note_session_error_if_auth(&e2);
                         eprintln!("[chat] get-last-msgs fallback lỗi: {e2}");
                         Err(e2)
                     }
@@ -1118,9 +1122,7 @@ impl AppCore {
                     mtype,
                     &content,
                 );
-                let retimed = !matches!(mtype, "chat.delete" | "chat.undo" | "recall")
-                    && core_bg.db.adopt_server_ts(&tid_bg, mid_opt, ts);
-                if inserted || retimed {
+                if inserted {
                     touched = true;
                 }
                 if mtype != "chat.delete" && newest.as_ref().map(|n| ts > n.0).unwrap_or(true) {
@@ -1320,6 +1322,21 @@ impl AppCore {
         mentions: Option<Value>,
         styles: Option<Value>,
     ) -> Result<Value, String> {
+        self.send_text_with_id(thread_id, text, now_millis(), quote, mentions, styles)
+            .await
+            .map(|(value, _)| value)
+    }
+
+    /// Giữ cùng clientId cho tin tạm, các lần thử và bản lưu trong DB.
+    pub async fn send_text_with_id(
+        &self,
+        thread_id: &str,
+        text: &str,
+        client_id: i64,
+        mut quote: Option<Value>,
+        mentions: Option<Value>,
+        styles: Option<Value>,
+    ) -> Result<(Value, bool), String> {
         let parts = self.session_parts()?;
         let guard = self.session_guard_for_uid(parts.uid.clone());
         let my_uid = parts.uid.clone();
@@ -1331,36 +1348,53 @@ impl AppCore {
         let imei = ctx.imei.clone().unwrap_or_default();
         let is_group = self.is_group(thread_id);
 
-        let client_id = now_millis();
-        let (host_keys, fallback_host, path, mut payload) = build_send_route(
-            is_group,
-            thread_id,
-            text,
-            client_id,
-            &imei,
-            quote.as_ref(),
-            mentions.as_ref(),
-        );
         let text_props_str = styles
             .as_ref()
             .filter(|s| s.as_array().is_some_and(|a| !a.is_empty()))
             .map(|s| json!({ "styles": s, "ver": 0 }).to_string());
-        if let Some(tp) = text_props_str.as_ref() {
-            payload["textProperties"] = Value::String(tp.clone());
-        }
-        let host = zalo_core::api::resolve_host(&self.service_map_value(), host_keys)
-            .unwrap_or_else(|| fallback_host.to_string());
-        let inner = zalo_core::api::pc_post(
-            &ctx,
-            &secret,
-            &host,
-            path,
-            &payload,
-            Some(&cookies),
-        )
-        .await
-        .map_err(|e| e.to_string())?;
-        check_zalo_ec(&inner, "Gửi tin nhắn")?;
+        let mut without_quote = false;
+        let inner = loop {
+            let (host_keys, fallback_host, path, mut payload) = build_send_route(
+                is_group,
+                thread_id,
+                text,
+                client_id,
+                &imei,
+                quote.as_ref(),
+                mentions.as_ref(),
+            );
+            if let Some(tp) = text_props_str.as_ref() {
+                payload["textProperties"] = Value::String(tp.clone());
+            }
+            let host = zalo_core::api::resolve_host(&self.service_map_value(), host_keys)
+                .unwrap_or_else(|| fallback_host.to_string());
+            let result =
+                zalo_core::api::post_text(&ctx, &secret, &host, path, &payload, &cookies, || {
+                    self.check_session_guard(&guard)
+                })
+                .await;
+            if quote.as_ref().is_some_and(|q| !q.is_null()) && quote_rejected(&result) {
+                quote = None;
+                without_quote = true;
+                continue;
+            }
+            // Lỗi transport nghi "phiên hết hạn" -> validate & force_logout nếu server xác nhận (#79).
+            if let Err(e) = &result {
+                self.note_session_error_if_auth(e);
+            }
+            let inner = result.map_err(|e| e.to_string())?;
+            // Lỗi logic 600 (phiên hết hạn) từ chính response gửi tin -> validate (#79).
+            let inner_ec = inner
+                .get("error_code")
+                .or_else(|| inner.pointer("/data/error_code"))
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            if inner_ec == 600 {
+                self.spawn_session_validate();
+            }
+            check_zalo_ec(&inner, "Gửi tin nhắn")?;
+            break inner;
+        };
 
         // Lưu msgId server trả về (hỗ trợ cả string lẫn number, cả /data/msgId lẫn /msgId) + clientId.
         let sent_msg_id = inner
@@ -1433,7 +1467,10 @@ impl AppCore {
         }
         // Gửi xong thì hết "đang nhập".
         self.clear_typing(thread_id);
-        Ok(json!({"ok": true, "msg": inner, "clientId": client_id, "msgId": sent_msg_id}))
+        Ok((
+            json!({"ok": true, "msg": inner, "clientId": client_id, "msgId": sent_msg_id}),
+            without_quote,
+        ))
     }
 
     /// Gửi tín hiệu "đang soạn tin" (typing indicator):
@@ -3747,11 +3784,20 @@ impl AppCore {
     /// Xoá lịch sử hội thoại phía máy này (`message/deleteconver` hoặc `group/deleteconver`).
     pub async fn delete_conversation(&self, thread_id: &str) -> Result<Value, String> {
         let parts = self.session_parts()?;
+        let guard = self.session_guard_for_uid(parts.uid.clone());
+        let thread_id = thread_id.trim();
+        if thread_id.is_empty() {
+            return Err("Thiếu mã hội thoại".into());
+        }
         let mut ctx: Context = parts.ctx;
         ctx.api_type = PC_API_TYPE;
         ctx.api_version = PC_API_VERSION;
         let is_group = self.is_group(thread_id);
-        let latest = self.db.history(thread_id, None, None, 1).ok().and_then(|mut v| v.pop());
+        let cutoff = self.db.thread_delete_cutoff(thread_id)?;
+        let latest = self.db.history(thread_id, None, None, 1)?.pop();
+        if !self.check_session_guard(&guard) {
+            return Err("phiên đã thay đổi".into());
+        }
         let last_msg_id = latest
             .as_ref()
             .and_then(|m| m.get("msgId").or_else(|| m.get("msg_id")).and_then(|x| x.as_str()))
@@ -3829,11 +3875,14 @@ impl AppCore {
             Some(&parts.cookies),
         )
         .await
-        .map_err(|e| e.to_string());
-        if r.is_ok() {
-            self.db.delete_thread_local(thread_id);
+        .map_err(|e| e.to_string())?;
+        if !self.check_session_guard(&guard) {
+            return Err("phiên đã thay đổi".into());
         }
-        r
+        self.db
+            .delete_thread_local(thread_id, cutoff, guard.db_gen)
+            .map_err(|e| format!("Chưa xoá được lịch sử trên máy: {e}"))?;
+        Ok(r)
     }
 
     fn alias_cache_slot() -> &'static std::sync::Mutex<((u64, String), std::collections::HashMap<String, String>)> {
@@ -3860,7 +3909,7 @@ impl AppCore {
         }
     }
 
-    pub(crate) fn cached_aliases_for_session(&self) -> std::collections::HashMap<String, String> {
+    pub fn cached_aliases_for_session(&self) -> std::collections::HashMap<String, String> {
         let key = self.alias_cache_key();
         Self::alias_cache_slot()
             .lock()
@@ -5791,7 +5840,7 @@ impl AppCore {
         body.extend_from_slice(&jpeg);
         body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
 
-        let client = zalo_core::proxy::client_builder()
+        let client = reqwest::Client::builder()
             .user_agent(zalo_core::context::PC_USER_AGENT)
             .build()
             .map_err(|e| e.to_string())?;
@@ -5889,9 +5938,12 @@ impl AppCore {
         body.extend_from_slice(&jpeg_bytes);
         body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
 
-        let builder = zalo_core::proxy::client_builder()
+        let mut builder = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(30))
             .user_agent(zalo_core::context::PC_USER_AGENT);
+        if let Some(px) = zalo_core::qr::lab_proxy() {
+            builder = builder.proxy(reqwest::Proxy::all(px).map_err(|e| e.to_string())?);
+        }
         let client = builder.build().map_err(|e| e.to_string())?;
         let resp = client
             .post(&url)
@@ -8249,6 +8301,15 @@ fn extract_card_qr_url(resp: &Value, uid: &str) -> Option<String> {
     pick(&parsed, uid).or_else(|| parsed.get("data").and_then(|d| pick(d, uid)))
 }
 
+fn quote_rejected(result: &zalo_core::Result<Value>) -> bool {
+    match result {
+        // pc_decode_envelope dùng -1 khi thiếu error_code. Không gửi lại nếu chưa rõ kết quả.
+        Err(zalo_core::ZaloApiError::Coded { code, .. }) => !matches!(code, -1 | 0),
+        Ok(inner) => check_zalo_ec(inner, "Gửi tin nhắn").is_err(),
+        Err(_) => false,
+    }
+}
+
 fn check_zalo_ec(resp: &Value, op: &str) -> Result<(), String> {
     let ec = resp
         .get("error_code")
@@ -10231,6 +10292,24 @@ mod tests {
     }
 
     #[test]
+    fn quote_fallback_requires_a_server_rejection() {
+        use zalo_core::ZaloApiError;
+        let coded = |code| {
+            Err(ZaloApiError::Coded {
+                code,
+                message: String::new(),
+            })
+        };
+        assert!(quote_rejected(&coded(111)));
+        assert!(quote_rejected(&Ok(json!({"data": {"error_code": 102}}))));
+        assert!(!quote_rejected(&coded(-1)));
+        assert!(!quote_rejected(&Err(ZaloApiError::Message(
+            "timeout".into()
+        ))));
+        assert!(!quote_rejected(&Ok(json!({"msgId": "ok"}))));
+    }
+
+    #[test]
     fn build_send_route_matches_pc_bundle_endpoints_and_payloads() {
         // 1) 1-1 plain text -> /api/message/sms
         let (hk, _, path, p) = build_send_route(false, "111", "chào", 10, "im", None, None);
@@ -10259,6 +10338,7 @@ mod tests {
         // 4) Group quote -> /api/group/quote
         let (_, _, path, p) = build_send_route(true, "999", "trả lời nhóm", 13, "im", Some(&q), None);
         assert_eq!(path, "/api/group/quote");
+        assert_eq!(p["clientId"], 13);
         assert_eq!(p["grid"], "999");
         assert_eq!(p["qmsgId"], 333);
 

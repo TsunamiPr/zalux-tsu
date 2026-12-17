@@ -10,9 +10,10 @@
 //!   cùng lối tắt Đồng bộ, Thiết lập và Đăng xuất.
 
 use gpui::prelude::*;
+use crate::ui::zoom::px;
 use gpui::{
     AnyElement, App, AsyncApp, Context, Entity, FontWeight, Render, SharedString, Subscription,
-    Window, div, px,
+    Window, div,
 };
 use gpui_component::input::{Input, InputEvent, InputState};
 

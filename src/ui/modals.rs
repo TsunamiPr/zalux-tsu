@@ -16,9 +16,10 @@ use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use gpui::prelude::*;
+use crate::ui::zoom::{logical, px};
 use gpui::{
     AnyElement, App, AsyncApp, Context, Entity, FontWeight, ListAlignment, ListState, MouseButton,
-    SharedString, Subscription, Window, div, list, px, relative,
+    SharedString, Subscription, Window, div, list, relative,
 };
 use gpui_component::input::{Input, InputEvent, InputState};
 
@@ -253,6 +254,11 @@ impl GlobalModalsView {
         });
 
         let mut subs = Vec::new();
+        subs.push(cx.subscribe(&store, |this, _, event, _| {
+            if matches!(event, crate::app::AppEvent::ZoomChanged) {
+                this.forward_list_state.remeasure();
+            }
+        }));
         subs.push(cx.observe(&store, |this, store, cx| {
             let s = store.read(cx);
             if s.forward_for.is_none() && s.forward_batch.is_none() && s.forward_media.is_none() {
@@ -4023,8 +4029,8 @@ impl GlobalModalsView {
         ));
 
         let vp = window.viewport_size();
-        let max_w = (f32::from(vp.width) - 32.0).max(280.0);
-        let max_h = (f32::from(vp.height) - 48.0).max(260.0);
+        let max_w = (logical(vp.width) - 32.0).max(280.0);
+        let max_h = (logical(vp.height) - 48.0).max(260.0);
 
         let card = div()
             .w(px(480.0_f32.min(max_w)))

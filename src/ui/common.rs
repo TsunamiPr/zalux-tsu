@@ -12,11 +12,13 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use gpui::prelude::*;
+use crate::ui::zoom::px;
 use gpui::{
     Animation, AnimationExt as _, AnyElement, App, AsyncApp, BoxShadow, Div, ElementId, Entity,
     FontWeight, Hsla, ImageSource, MouseButton, ObjectFit, RenderImage, SharedString, Window, div,
-    ease_out_quint, img, point, px,
+    ease_out_quint, img, point,
 };
+use gpui_component::scroll::{Scrollbar, ScrollbarHandle, ScrollbarMode};
 use time::format_description::FormatItem;
 use time::macros::format_description;
 use time::{OffsetDateTime, UtcOffset};
@@ -29,6 +31,50 @@ use crate::ui::theme::{Palette, hex, hexa};
 
 #[allow(unused_imports)]
 pub use crate::ui::media::{MediaKind, MediaSrc, media_src};
+
+/// Thanh cuộn dọc chuẩn đồng bộ sáng/tối dùng chung cho mọi khung danh sách GPUI
+/// (`ScrollHandle`, `ListState`, `UniformListScrollHandle`).
+pub fn vertical_scrollbar<H: ScrollbarHandle + Clone>(
+    id: impl Into<ElementId>,
+    scroll_handle: &H,
+    pal: Palette,
+) -> Scrollbar {
+    let thumb_bg = if pal.is_dark {
+        hexa(0x94a3b8, 0.34)
+    } else {
+        hexa(0x64748b, 0.30)
+    };
+    let thumb_hover = if pal.is_dark {
+        hexa(0xcbd5e1, 0.56)
+    } else {
+        hexa(0x475569, 0.52)
+    };
+    let thumb_active = if pal.is_dark {
+        hexa(0xe2e8f0, 0.72)
+    } else {
+        hexa(0x334155, 0.68)
+    };
+    Scrollbar::vertical(scroll_handle)
+        .id(id)
+        .mode(ScrollbarMode::Always)
+        .styles(move |styles| {
+            styles
+                .track(|s| s.bg(gpui::transparent_black()))
+                .thumb(move |s| s.bg(thumb_bg))
+                .thumb_hover(move |s| s.bg(thumb_hover))
+                .thumb_active(move |s| s.bg(thumb_active))
+        })
+}
+
+/// Thanh cuộn dọc tự ẩn (`ScrollbarMode::Scrolling`) dành cho các panel hẹp
+/// (Sidebar tìm kiếm, Info panel, Picker) để giao diện gọn gàng hơn khi không cuộn.
+pub fn vertical_scrollbar_auto<H: ScrollbarHandle + Clone>(
+    id: impl Into<ElementId>,
+    scroll_handle: &H,
+    pal: Palette,
+) -> Scrollbar {
+    vertical_scrollbar(id, scroll_handle, pal).mode(ScrollbarMode::Scrolling)
+}
 
 #[allow(dead_code)]
 pub const EMOJIS: &[&str] = &[
@@ -396,7 +442,8 @@ pub fn split_mentions(
     let mut out = Vec::new();
     let mut plain_start = 0usize;
     let mut scan = 0usize;
-    while let Some(rel) = text[scan..].find('@') {
+    let plain = crate::message_code::prose(text);
+    while let Some(rel) = plain[scan..].find('@') {
         let at_idx = scan + rel;
         if !is_mention_boundary_before(text, at_idx) {
             scan = at_idx + 1;
@@ -473,6 +520,18 @@ pub fn resolve_person_identity(
     if !key.is_empty() && key == store.my_uid.as_str() {
         take_name(&mut name, &store.me.name);
         take_av(&mut avatar, &store.me.avatar);
+    }
+    // Alias thắng mọi nguồn tên gốc.
+    let alias = store.alias_of(key, "").or_else(|| {
+        store
+            .group_info
+            .members
+            .iter()
+            .find(|m| m.uid == key || m.global == key)
+            .and_then(|m| store.alias_of(&m.uid, &m.global))
+    });
+    if let Some(al) = alias {
+        take_name(&mut name, al);
     }
     // Ưu tiên tên gợi nhớ (alias) đã hợp nhất trên `store.threads` / `store.friends`
     // trước các nguồn tên gốc (`extra`, `cached_user_mini`, `group_info.members`).

@@ -1,7 +1,9 @@
 //! Hệ thống giao diện và bảng màu chủ đề cho Zalux (GPUI).
 //!
-//! Hỗ trợ đầy đủ 2 bảng màu **Obsidian Dark** và **Light**, chuyển đổi tức thì
+//! Hỗ trợ **Obsidian Dark**, **OLED Black** và **Light**, chuyển đổi tức thì
 //! cùng với đồng bộ `gpui_component::ThemeMode`.
+
+pub(crate) mod custom_font;
 
 use std::borrow::Cow;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
@@ -21,9 +23,15 @@ pub const NATIVE_UI_FONT_FAMILY: &str = ".AppleSystemUIFont";
 pub const NATIVE_UI_FONT_FAMILY: &str = "Inter";
 
 static SYSTEM_LIGHT_APPEARANCE: AtomicBool = AtomicBool::new(false);
-// 0 = unsynced, 1 = dark, 2 = light
+static OLED_DARK: AtomicBool = AtomicBool::new(false);
+
+pub fn set_oled_dark(enabled: bool) {
+    OLED_DARK.store(enabled, Ordering::Relaxed);
+}
+
+// 0 = unsynced, 1 = dark, 2 = light, 3 = OLED
 static SYNCED_THEME_STATE: AtomicU8 = AtomicU8::new(0);
-// 0 = system (native), 1 = Inter, 2 = Be Vietnam Pro
+// 0 = system (native), 1 = Inter, 2 = Be Vietnam Pro, 3 = custom
 static ACTIVE_FONT_PREF: AtomicU8 = AtomicU8::new(0);
 /// Màu chủ đạo đang kích hoạt (`0x00RRGGBB`, `0xFF00_0000` = dùng mặc định Zalo Blue).
 const DEFAULT_PRIMARY_SENTINEL: u32 = 0xFF00_0000;
@@ -201,11 +209,12 @@ pub fn readable_accent_fg_rgb(rgb: u32, is_dark: bool) -> u32 {
     cur
 }
 
-/// Cập nhật lựa chọn phông chữ toàn cục (`"system"` | `"inter"` | `"be_vietnam_pro"`).
+/// Cập nhật lựa chọn phông chữ toàn cục.
 pub fn set_ui_font_pref(pref: &str) {
     let code = match pref.trim() {
         "inter" => 1,
         "be_vietnam_pro" => 2,
+        key if custom_font::is_custom(key) => 3,
         _ => 0,
     };
     ACTIVE_FONT_PREF.store(code, Ordering::Relaxed);
@@ -213,11 +222,12 @@ pub fn set_ui_font_pref(pref: &str) {
 
 /// Tên họ phông chữ đang áp dụng cho mọi cửa sổ GPUI.
 #[inline]
-pub fn current_ui_font_family() -> &'static str {
+pub fn current_ui_font_family() -> gpui::SharedString {
     match ACTIVE_FONT_PREF.load(Ordering::Relaxed) {
-        1 => "Inter",
-        2 => "Be Vietnam Pro",
-        _ => NATIVE_UI_FONT_FAMILY,
+        1 => "Inter".into(),
+        2 => "Be Vietnam Pro".into(),
+        3 => custom_font::family().unwrap_or_else(|| NATIVE_UI_FONT_FAMILY.into()),
+        _ => NATIVE_UI_FONT_FAMILY.into(),
     }
 }
 
@@ -238,7 +248,7 @@ pub fn bundled_ui_fonts() -> Vec<Cow<'static, [u8]>> {
 
 /// Shared emoji & symbol fallback chain prioritizing the synthesized Zalo Emoji `sbix` font.
 pub fn emoji_font_fallbacks() -> FontFallbacks {
-    FontFallbacks::from_fonts(vec![
+    let mut families = vec![
         "Zalo Emoji".into(),
         "Segoe UI Emoji".into(),
         "Twemoji".into(),
@@ -248,7 +258,15 @@ pub fn emoji_font_fallbacks() -> FontFallbacks {
         "Noto Sans Symbols 2".into(),
         "Noto Sans Symbols".into(),
         "Symbola".into(),
-    ])
+    ];
+    if ACTIVE_FONT_PREF.load(Ordering::Relaxed) == 3 {
+        // DirectWrite chỉ tìm phông dự phòng trong bộ phông của hệ thống.
+        #[cfg(target_os = "windows")]
+        families.push("Segoe UI".into());
+        #[cfg(not(target_os = "windows"))]
+        families.push("Be Vietnam Pro".into());
+    }
+    FontFallbacks::from_fonts(families)
 }
 
 /// Update the cached OS appearance so `"system"` theme resolves dynamically to light or dark.
@@ -274,10 +292,12 @@ pub fn hexa(v: u32, a: f32) -> Hsla {
     c.into()
 }
 
-/// Bảng màu toàn cục Zalux (Obsidian Dark & Light).
+/// Bảng màu toàn cục Zalux.
 #[derive(Clone, Copy, Debug)]
 pub struct Palette {
     pub is_dark: bool,
+    pub is_oled: bool,
+    pub control_track: Hsla,
     pub bg: Hsla,
     pub bg2: Hsla,
     pub rail: Hsla,
@@ -373,6 +393,8 @@ pub fn dark_palette() -> Palette {
 
     Palette {
         is_dark: true,
+        is_oled: false,
+        control_track: hexa(0x080c14, 0.55),
         bg: hex(0x070a10),
         bg2: hex(0x0b0f17),
         rail: hex(0x07090f),
@@ -419,6 +441,61 @@ pub fn dark_palette() -> Palette {
     }
 }
 
+/// Nền chính tắt hẳn điểm ảnh OLED. Các lớp nổi và tin nhắn giữ độ tương phản riêng.
+fn oled_palette() -> Palette {
+    let dark = dark_palette();
+    let black = hex(0x000000);
+    Palette {
+        is_oled: true,
+        bg: black,
+        bg2: black,
+        rail: black,
+        chat_bg: black,
+        panel2: black,
+        glass: black,
+        control_track: black,
+        rail_fg: hex(0xa6a6ab),
+        rail_hover: hexa(0xffffff, 0.10),
+        rail_active: hexa(dark.accent_rgb, 0.24),
+        surface: hex(0x101011),
+        surface2: hex(0x1b1b1e),
+        surface3: hex(0x2b2b30),
+        pinned_bg: hex(0x101011),
+        composer_bg: hex(0x101011),
+        hover_subtle: hexa(0xffffff, 0.09),
+        border: hexa(0xffffff, 0.12),
+        border_strong: hexa(0xffffff, 0.23),
+        line_soft: hexa(0xffffff, 0.08),
+        text: hex(0xf2f2f4),
+        text2: hex(0xcdcdd2),
+        muted: hex(0xa3a3aa),
+        faint: hex(0x8a8a91),
+        mine: hex(mix_rgb(0x101114, dark.accent_rgb, 0.32)),
+        overlay: hexa(0x000000, 0.75),
+        ..dark
+    }
+}
+
+/// Chỉ nội suy nền của hộp Thiết lập trong lúc xoay biểu tượng OLED.
+pub(super) fn transition_oled_surfaces(mut pal: Palette, level: f32) -> Palette {
+    let (slate, oled) = if pal.is_oled {
+        (dark_palette(), pal)
+    } else {
+        (pal, oled_palette())
+    };
+    let mix = |from: Hsla, to: Hsla| {
+        from.alpha(1.0)
+            .blend(to.alpha(level))
+            .alpha(from.a + (to.a - from.a) * level)
+    };
+    pal.glass = mix(slate.glass, oled.glass);
+    pal.control_track = mix(slate.control_track, oled.control_track);
+    pal.surface = mix(slate.surface, oled.surface);
+    pal.surface2 = mix(slate.surface2, oled.surface2);
+    pal.surface3 = mix(slate.surface3, oled.surface3);
+    pal
+}
+
 /// Bảng màu giao diện Sáng (Light Theme).
 pub fn light_palette() -> Palette {
     let is_default = ACTIVE_PRIMARY_RGB.load(Ordering::Relaxed) == DEFAULT_PRIMARY_SENTINEL;
@@ -458,6 +535,8 @@ pub fn light_palette() -> Palette {
 
     Palette {
         is_dark: false,
+        is_oled: false,
+        control_track: hex(0xf4f4f2),
         bg: hex(0xf4f4f2),
         bg2: hex(0xffffff),
         rail: hex(rail_rgb),
@@ -508,18 +587,10 @@ pub fn light_palette() -> Palette {
 pub fn palette(theme: &str) -> Palette {
     if is_light_theme(theme) {
         light_palette()
+    } else if OLED_DARK.load(Ordering::Relaxed) {
+        oled_palette()
     } else {
         dark_palette()
-    }
-}
-
-/// Cỡ chữ tin nhắn (px) theo `shell_settings.font_size` (`"small"` | `"medium"` | `"large"`).
-#[inline]
-pub fn msg_font_px(size: &str) -> f32 {
-    match size.trim().to_ascii_lowercase().as_str() {
-        "sm" | "small" => 13.0,
-        "lg" | "large" => 16.0,
-        _ => 14.0,
     }
 }
 
@@ -537,7 +608,7 @@ pub fn sync_gpui_component_theme(theme: &str, window: Option<&mut Window>, cx: &
     } else {
         ThemeMode::Dark
     };
-    let target_tag: u8 = if light { 2 } else { 1 };
+    let target_tag: u8 = if light { 2 } else if OLED_DARK.load(Ordering::Relaxed) { 3 } else { 1 };
     let mode_changed = cx
         .try_global::<Theme>()
         .map(|t| t.mode != target)
@@ -551,19 +622,43 @@ pub fn sync_gpui_component_theme(theme: &str, window: Option<&mut Window>, cx: &
         && (mode_changed
             || SYNCED_THEME_STATE.load(Ordering::Relaxed) != target_tag
             || SYNCED_PRIMARY_RGB.load(Ordering::Relaxed) != active_primary
-            || Theme::global(cx).font_family.as_ref() != active_font)
+            || Theme::global(cx).font_family != active_font
+            || Theme::global(cx).font_size != super::zoom::px(16.0))
     {
-        let pal = if light {
-            light_palette()
-        } else {
-            dark_palette()
-        };
+        let pal = palette(theme);
         Theme::update(cx, |th| {
-            th.font_family = active_font.into();
+            th.font_family = active_font;
+            th.font_size = super::zoom::px(16.0);
+            th.mono_font_size = super::zoom::px(13.0);
             apply_component_palette(th, pal);
         });
         SYNCED_THEME_STATE.store(target_tag, Ordering::Relaxed);
         SYNCED_PRIMARY_RGB.store(active_primary, Ordering::Relaxed);
+    }
+}
+
+fn selection_contrast(bg: Hsla, selection: Hsla) -> f32 {
+    let luminance = |color: Hsla| {
+        let rgb = color.to_rgb();
+        let byte = |channel: f32| (channel * 255.0).round() as u32;
+        relative_luminance((byte(rgb.r) << 16) | (byte(rgb.g) << 8) | byte(rgb.b))
+    };
+    let a = luminance(bg);
+    let b = luminance(bg.blend(selection));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+fn text_selection_color(pal: &Palette) -> Hsla {
+    // Đo sau khi pha lên cả hai nền tin nhắn. Ngưỡng thấp hơn một chút
+    // so với độ tương phản của vùng chọn xanh mặc định (khoảng 1.15:1).
+    let incoming = if pal.is_dark { pal.surface2 } else { pal.surface };
+    if [incoming, pal.mine]
+        .into_iter()
+        .any(|bg| selection_contrast(bg, pal.accent_soft) < 1.14)
+    {
+        pal.accent_fg.alpha(0.22)
+    } else {
+        pal.accent_soft
     }
 }
 
@@ -575,7 +670,7 @@ fn apply_component_palette(th: &mut Theme, pal: Palette) {
     c.input = pal.border_strong;
     c.ring = pal.accent;
     c.caret = pal.accent_fg;
-    c.selection = pal.accent_soft;
+    c.selection = text_selection_color(&pal);
     c.accent = pal.surface3;
     c.accent_foreground = pal.text;
     c.muted = pal.surface2;
@@ -624,6 +719,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn oled_uses_black_panels_and_distinct_message_surfaces() {
+        let pal = oled_palette();
+        assert!(pal.is_dark && pal.is_oled);
+        for bg in [pal.bg, pal.bg2, pal.rail, pal.chat_bg, pal.panel2, pal.glass] {
+            assert_eq!(bg, hex(0));
+        }
+        assert_ne!(pal.surface2, pal.chat_bg);
+        assert_ne!(pal.mine, pal.surface2);
+        assert_ne!(dark_palette().chat_bg, pal.chat_bg);
+        assert!(!palette("light").is_oled);
+    }
+
+    #[test]
     fn palette_switches_dark_and_light() {
         let d = palette("dark");
         let l = palette("light");
@@ -635,11 +743,42 @@ mod tests {
     }
 
     #[test]
-    fn msg_font_px_maps_sizes() {
-        assert_eq!(msg_font_px("small"), 13.0);
-        assert_eq!(msg_font_px("medium"), 14.0);
-        assert_eq!(msg_font_px("large"), 16.0);
-        assert_eq!(msg_font_px(""), 14.0);
+    fn selection_stays_visible_when_primary_matches_message_background() {
+        // Chỉ đổi bản sao bảng màu để không ảnh hưởng các test chạy song song.
+        for (mut pal, primary, mine) in [
+            (light_palette(), 0xffffff, 0xffffff),
+            (light_palette(), 0xf0f9ff, 0xfdfeff),
+            (dark_palette(), 0x000000, 0x090f19),
+            (oled_palette(), 0x1b1b1e, 0x141417),
+        ] {
+            pal.accent_soft = hexa(primary, pal.accent_soft.a);
+            pal.accent_fg = hex(readable_accent_fg_rgb(primary, pal.is_dark));
+            pal.mine = hex(mine);
+            let incoming = if pal.is_dark { pal.surface2 } else { pal.surface };
+            let selection = text_selection_color(&pal);
+            for bg in [incoming, pal.mine] {
+                assert!(selection_contrast(bg, selection) >= 1.2, "primary #{primary:06x}");
+            }
+        }
+    }
+
+    #[test]
+    fn selection_checks_sent_messages_even_when_received_messages_are_clear() {
+        let mut pal = light_palette();
+        let primary = 0xf13af1;
+        pal.accent_soft = hexa(primary, pal.accent_soft.a);
+        pal.accent_fg = hex(readable_accent_fg_rgb(primary, false));
+        pal.mine = hex(mix_rgb(0xffffff, primary, 0.13));
+        assert!(selection_contrast(pal.surface, pal.accent_soft) >= 1.14);
+        assert!(selection_contrast(pal.mine, pal.accent_soft) < 1.14);
+        assert!(selection_contrast(pal.mine, text_selection_color(&pal)) >= 1.14);
+    }
+
+    #[test]
+    fn selection_keeps_default_blue_on_all_themes() {
+        for pal in [light_palette(), dark_palette(), oled_palette()] {
+            assert_eq!(text_selection_color(&pal), pal.accent_soft);
+        }
     }
 
     #[test]

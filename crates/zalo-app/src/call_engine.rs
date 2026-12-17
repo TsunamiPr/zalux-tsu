@@ -1102,7 +1102,6 @@ pub fn handle_ws_event(core: &AppCore, v: &Value) {
 
 /// Bắt đầu cuộc gọi đi. Trả `call_id`; phần còn lại chạy nền và báo qua event.
 pub fn invite(core: &Arc<AppCore>, peer_uid: &str, video: bool) -> Result<u64, String> {
-    zalo_core::proxy::check_calls_allowed()?;
     let mgr = core.call.clone();
     if core.group.active() {
         return Err("đang có cuộc gọi khác".into());
@@ -1177,7 +1176,6 @@ pub fn invite(core: &Arc<AppCore>, peer_uid: &str, video: bool) -> Result<u64, S
 
 /// Nghe máy cuộc gọi đến (mặc định bật camera nếu là gọi video).
 pub fn accept(core: &Arc<AppCore>, call_id: u64) -> Result<(), String> {
-    zalo_core::proxy::check_calls_allowed()?;
     accept_with_options(core, call_id, false)
 }
 
@@ -1187,7 +1185,6 @@ pub fn accept_with_options(
     call_id: u64,
     cam_start_off: bool,
 ) -> Result<(), String> {
-    zalo_core::proxy::check_calls_allowed()?;
     let mgr = core.call.clone();
     if core.group.active() {
         return Err("đang có cuộc gọi khác".into());

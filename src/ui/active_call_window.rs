@@ -17,11 +17,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
+use crate::ui::zoom::{logical, px, window_size};
 use gpui::{
     AnyElement, App, AsyncApp, BoxShadow, Context, ElementId, Entity, FontWeight, ImageSource,
     ObjectFit, RenderImage, SharedString, Subscription, TitlebarOptions, Window,
     WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowKind, WindowOptions, div, img,
-    point, px, size,
+    point, size,
 };
 use gpui_component::Root;
 
@@ -454,7 +455,8 @@ pub fn sync_active_call_window(
         ActiveCallSnapshot::None => (520.0, 620.0),
     };
 
-    let bounds = WindowBounds::centered(None, size(px(init_w as f32), px(init_h as f32)), cx);
+    let initial_size = window_size(init_w, init_h, cx.primary_display().as_deref());
+    let bounds = WindowBounds::centered(None, initial_size, cx);
     let options = WindowOptions {
         window_bounds: Some(bounds),
         titlebar: Some(TitlebarOptions {
@@ -767,7 +769,7 @@ impl ActiveCallWindowView {
                     if self.last_auto_resize_key != key {
                         self.last_auto_resize_key = key;
                         let (w, h) = fit_size_for_video(c.video_w, c.video_h, 1280.0, 820.0);
-                        window.resize(size(px(w as f32), px(h as f32)));
+                        window.resize(window_size(w, h, window.display(cx).as_deref()));
                     }
                 }
                 ActiveCallSnapshot::Group(g) => {
@@ -781,7 +783,7 @@ impl ActiveCallWindowView {
                     if self.last_auto_resize_key != key {
                         self.last_auto_resize_key = key;
                         let (w, h) = window_size_for_count(vis, 1280.0, 820.0);
-                        window.resize(size(px(w as f32), px(h as f32)));
+                        window.resize(window_size(w, h, window.display(cx).as_deref()));
                     }
                 }
                 _ => {}
@@ -2518,6 +2520,7 @@ impl ActiveCallWindowView {
 
 impl Render for ActiveCallWindowView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        super::zoom::sync_rem_size(window, cx);
         // Giải phóng các GPU texture của khung hình cũ để 0MB rò rỉ VRAM.
         for old in self.stale_images.drain(..) {
             let _ = window.drop_image(old);
@@ -2534,8 +2537,8 @@ impl Render for ActiveCallWindowView {
         } else {
             0.0
         };
-        let stage_w = (vp.width.as_f32() as f64 - roster_w).max(200.0);
-        let stage_h = (vp.height.as_f32() as f64 - 48.0 - 82.0).max(200.0);
+        let stage_w = (logical(vp.width) as f64 - roster_w).max(200.0);
+        let stage_h = (logical(vp.height) as f64 - 48.0 - 82.0).max(200.0);
 
         let snap_clone = self.snap.clone();
         let center: AnyElement = match &snap_clone {

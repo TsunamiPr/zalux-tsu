@@ -169,6 +169,7 @@ pub fn start_qr(store: Entity<AppStore>, cx: &mut App) {
         s.qr_image = None;
         s.qr_name.clear();
         s.qr_avatar.clear();
+        s.qr_auto_retries = 0;
         s.qr_msg = t(lang, "Đang tạo mã QR…", "Generating QR code…").to_string();
         cx.notify();
         s.session_gen
@@ -836,6 +837,10 @@ fn load_contacts_inner(store: Entity<AppStore>, force: bool, cx: &mut App) {
     let st_bg = store.clone();
     cx.spawn(async move |cx: &mut AsyncApp| {
         let res = spawn_bg(async move { api::friends_list_refresh(force).await }).await;
+        let aliases = spawn_bg(async { tokio::task::spawn_blocking(api::user_aliases).await })
+            .await
+            .ok()
+            .and_then(|r| r.ok());
         match res {
             Ok(Ok(list)) => {
                 st_bg.update(cx, |s, cx| {
@@ -855,6 +860,9 @@ fn load_contacts_inner(store: Entity<AppStore>, force: bool, cx: &mut App) {
                                 }
                             }
                         }
+                    }
+                    if let Some(a) = aliases {
+                        s.set_user_aliases(a);
                     }
                     s.friends = list;
                     s.friends_loading = false;
@@ -1018,10 +1026,17 @@ pub fn refresh_friends_silent(store: Entity<AppStore>, cx: &mut App) {
             (friends, inc, sent)
         })
         .await;
+        let aliases = spawn_bg(async { tokio::task::spawn_blocking(api::user_aliases).await })
+            .await
+            .ok()
+            .and_then(|r| r.ok());
         if let Ok((friends, inc, sent)) = res {
             store.update(cx, |s, cx| {
                 if !s.logged_in || s.session_gen != sess_gen {
                     return;
+                }
+                if let Some(a) = aliases {
+                    s.set_user_aliases(a);
                 }
                 if let Ok(list) = friends {
                     s.friends = list;
@@ -2257,13 +2272,14 @@ pub fn toggle_thread_label_now(
 }
 
 pub fn delete_thread_now(store: Entity<AppStore>, tid: String, cx: &mut App) {
-    let (logged_in, sess_gen) = {
+    let (sess_gen, through_ts) = {
         let s = store.read(cx);
-        (s.logged_in, s.session_gen)
+        if !s.logged_in {
+            return;
+        }
+        let ts = s.threads.iter().find(|t| t.id == tid).map_or(0, |t| t.last_ts);
+        (s.session_gen, ts)
     };
-    if !logged_in {
-        return;
-    }
     cx.spawn(async move |cx: &mut AsyncApp| {
         let tid_bg = tid.clone();
         let res = spawn_bg(async move { api::delete_conversation(&tid_bg).await }).await;
@@ -2274,10 +2290,8 @@ pub fn delete_thread_now(store: Entity<AppStore>, tid: String, cx: &mut App) {
                         return false;
                     }
                     let lang = s.lang();
-                    if s.active.as_deref() == Some(tid.as_str()) {
-                        s.active = None;
-                        s.messages.clear();
-                    }
+                    s.apply_deleted_history(&tid, through_ts);
+                    s.sync_unread_badge();
                     s.show_toast(
                         t(
                             lang,
@@ -2383,6 +2397,7 @@ pub fn set_alias_for_uid_now(
                     if !s.logged_in || s.session_gen != sess_gen {
                         return;
                     }
+                    s.patch_user_alias(&uid, &alias);
                     if !alias.is_empty() {
                         for th in s.threads.iter_mut() {
                             if th.id == uid && !th.group {

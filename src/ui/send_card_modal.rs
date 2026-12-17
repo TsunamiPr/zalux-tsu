@@ -8,9 +8,9 @@
 use std::collections::HashMap;
 
 use gpui::prelude::*;
+use crate::ui::zoom::px;
 use gpui::{
     AnyElement, Context, ElementId, Entity, FontWeight, SharedString, Subscription, Window, div,
-    px,
 };
 use gpui_component::Sizable as _;
 use gpui_component::input::{Input, InputEvent, InputState};

@@ -14,7 +14,7 @@ body:
     attributes:
       label: Phiên bản Zalux
       description: Xem trong Cài đặt → Hệ thống (hoặc commit hash nếu tự build)
-      placeholder: "Ví dụ: v1.2.0"
+      placeholder: "Ví dụ: v1.2.1"
     validations:
       required: true
 

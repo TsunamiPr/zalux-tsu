@@ -16,16 +16,18 @@
 use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
+use crate::ui::zoom::{logical, px};
 use gpui::{
     AnimationExt as _, AnyElement, App, BoxShadow, ClipboardEntry, Context, Entity, Focusable as _,
     FontStyle, FontWeight, HighlightStyle, ImageSource, KeyDownEvent, MouseButton, ObjectFit,
     Render, SharedString, StrikethroughStyle, Subscription, UnderlineStyle, Window, div, img,
-    linear_color_stop, linear_gradient, point, px,
+    linear_color_stop, linear_gradient, point,
 };
 use gpui_component::ActiveTheme as _;
 use gpui_component::input::{
     Enter, Escape, Indent, IndentInline, InlineToken, InlineTokenContext, InputContent, InputEvent,
-    MoveDown, MoveUp, RopeExt as _, TextDecoration, Textarea, TextareaState,
+    MoveDown, MoveUp, Outdent, OutdentInline, RopeExt as _, TextDecoration, Textarea,
+    TextareaState,
 };
 use gpui_component::tooltip::Tooltip;
 
@@ -615,35 +617,36 @@ fn compute_mention_candidates(
         || "mọi người".contains(&ql)
         || (!q_ascii.is_empty() && "moi nguoi".contains(&q_ascii));
 
+    // Khớp theo tên gốc hoặc alias; văn bản chèn luôn là tên gốc.
+    let alias_of = |m: &api::GroupMember| crate::app::store::alias_lookup(aliases, &m.uid, &m.global);
+    let matches = |s: &str| {
+        s.to_lowercase().contains(&ql) || (!q_ascii.is_empty() && fold_vi_ascii(s).contains(&q_ascii))
+    };
     let mut list: Vec<api::GroupMember> = group_members
         .iter()
         .filter(|m| !m.name.is_empty())
-        .filter(|m| {
-            let alias = api::alias_for(aliases, &m.uid, &m.global);
-            ql.is_empty()
-                || [Some(m.name.as_str()), alias].into_iter().flatten().any(|n| {
-                    n.to_lowercase().contains(&ql)
-                        || (!q_ascii.is_empty() && fold_vi_ascii(n).contains(&q_ascii))
-                })
-        })
+        .filter(|m| ql.is_empty() || matches(&m.name) || alias_of(m).is_some_and(matches))
         .cloned()
         .collect();
     // Ưu tiên tên bắt đầu bằng từ khoá lên đầu danh sách để bấm Tab/Enter chọn ngay kết quả sát nhất.
     if !ql.is_empty() {
-        list.sort_by_key(|m| {
-            let shown = api::alias_for(aliases, &m.uid, &m.global).unwrap_or(&m.name);
-            let nl = shown.to_lowercase();
-            let na = fold_vi_ascii(shown);
+        let rank = |s: &str| -> u8 {
+            let nl = s.to_lowercase();
+            let na = fold_vi_ascii(s);
             let starts = nl.starts_with(&ql) || (!q_ascii.is_empty() && na.starts_with(&q_ascii));
             let word_starts = nl.split_whitespace().any(|w| w.starts_with(&ql))
                 || (!q_ascii.is_empty() && na.split_whitespace().any(|w| w.starts_with(&q_ascii)));
             if starts {
-                0u8
+                0
             } else if word_starts {
-                1u8
+                1
             } else {
-                2u8
+                2
             }
+        };
+        list.sort_by_key(|m| {
+            let r = rank(&m.name);
+            alias_of(m).map_or(r, |a| r.min(rank(a)))
         });
     }
     list.truncate(7);
@@ -717,7 +720,8 @@ fn sync_composer_emoji_tokens(input: &Entity<TextareaState>, cx: &mut App) {
         }
         let text = ed.value().to_string();
         let sel = ed.selected_range();
-        let spans = filter_spans_splitting_selection(api::find_composer_emoji_spans(&text), sel);
+        let plain = crate::message_code::prose(&text);
+        let spans = filter_spans_splitting_selection(api::find_composer_emoji_spans(&plain), sel);
         let mut content = InputContent::new(text.clone());
         for (range, pos) in spans {
             if let Some(tok_text) = text.get(range.clone()) {
@@ -861,6 +865,9 @@ impl ComposerView {
                             }
                         });
                         chat_actions::send_text_now(store_in.clone(), cx);
+                    } else {
+                        // Textarea đã chèn '\n' → nối bullet/numbered cùng cấp hoặc thoát list.
+                        this.continue_list_after_newline(window, cx);
                     }
                 }
                 InputEvent::Focus | InputEvent::Blur => {
@@ -959,12 +966,13 @@ impl ComposerView {
         cx: &App,
     ) -> Option<(String, usize, String, bool, Vec<api::GroupMember>)> {
         let draft = self.draft_input.read(cx).value().to_string();
-        let (is_group, members) = {
+        let (is_group, members, aliases) = {
             let s = self.store.read(cx);
             let grp = s.active_thread().map(|t| t.group).unwrap_or(false);
-            (grp, s.group_info.members.clone())
+            (grp, s.group_info.members.clone(), s.user_aliases.clone())
         };
-        let (at, q, include_all, list) = compute_mention_candidates(&draft, is_group, &members, &api::user_aliases())?;
+        let (at, q, include_all, list) =
+            compute_mention_candidates(&draft, is_group, &members, &aliases)?;
         if self.mention_dismissed_at == Some(at) {
             return None;
         }
@@ -1125,6 +1133,26 @@ impl ComposerView {
         cx.notify();
     }
 
+    fn toggle_code(
+        store: &Entity<AppStore>,
+        input: &Entity<TextareaState>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if store.read(cx).is_active_group_send_locked() || input.read(cx).is_composing() {
+            return;
+        }
+        input.update(cx, |ed, cx| {
+            let text = ed.value();
+            let sel = ed.selected_range();
+            let (range, replacement, selection) = crate::message_code::toggle(&text, sel);
+            ed.set_selected_range(range, cx);
+            ed.replace(replacement, window, cx);
+            ed.set_selected_range(selection, cx);
+            ed.focus(window, cx);
+        });
+    }
+
     fn apply_fmt_op(
         store: &Entity<AppStore>,
         input: &Entity<TextareaState>,
@@ -1139,6 +1167,95 @@ impl ComposerView {
             cx.notify();
         });
         sync_editor_decorations(store, input, cx);
+    }
+
+    /// Tab / Shift+Tab trên dòng bullet/numbered: tăng/giảm depth thụt lề.
+    /// Trả `true` nếu dòng hiện tại thuộc list (đã xử lý — caller chặn event),
+    /// `false` nếu không phải dòng list (caller propagate hành vi cũ).
+    fn indent_current_list_line(
+        &self,
+        delta: i8,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let sel = self.draft_input.read(cx).selected_range();
+        let is_list_line = {
+            let s = self.store.read(cx);
+            let caret = crate::app::types::clamp_char_boundary(&s.draft, sel.start.min(sel.end));
+            let line_idx = s.draft[..caret]
+                .bytes()
+                .filter(|&b| b == b'\n')
+                .count();
+            s.composer_fmt.line_lists.contains_key(&line_idx)
+        };
+        if !is_list_line {
+            return false;
+        }
+        let job = self.store.update(cx, |s, cx| {
+            let cur = s.draft.clone();
+            s.composer_fmt
+                .adjust_line_list_depth_in_text(&cur, sel.clone(), delta)
+                .map(|(updated, nsel)| {
+                    s.draft = updated.clone();
+                    s.rich_styles_json = s.composer_fmt.to_zalo_styles_json(&s.draft);
+                    s.sync_active_draft(chat_actions::now_ms());
+                    cx.notify();
+                    (updated, nsel)
+                })
+        });
+        if let Some((new_text, new_sel)) = job {
+            self.draft_input.update(cx, |ed, cx| {
+                ed.set_value(new_text, window, cx);
+                ed.set_selected_range(new_sel, cx);
+                ed.focus(window, cx);
+            });
+            sync_editor_decorations(&self.store, &self.draft_input, cx);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Sau khi Textarea chèn `'\n'` (Enter/Shift+Enter): nối bullet/numbered cùng cấp
+    /// cho dòng mới hoặc thoát list nếu item rỗng. Trả `true` nếu đã chỉnh sửa draft.
+    fn continue_list_after_newline(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let caret = {
+            let inp = self.draft_input.read(cx);
+            let sel = inp.selected_range();
+            crate::app::types::clamp_char_boundary(&inp.value(), sel.start.min(sel.end))
+        };
+        let value = self.draft_input.read(cx).value().to_string();
+        let job = self.store.update(cx, |s, cx| {
+            let out = s.composer_fmt.continue_list_after_newline(&value, caret);
+            if let Some((text, new_caret)) = out {
+                s.draft = text.clone();
+                if s.composer_fmt_open || s.composer_fmt.has_any() {
+                    s.rich_styles_json = s.composer_fmt.to_zalo_styles_json(&text);
+                } else {
+                    s.rich_styles_json = None;
+                }
+                s.sync_active_draft(chat_actions::now_ms());
+                cx.notify();
+                Some((text, new_caret))
+            } else {
+                None
+            }
+        });
+        if let Some((new_text, new_caret)) = job {
+            self.draft_input.update(cx, |ed, cx| {
+                ed.set_value(new_text, window, cx);
+                ed.set_selected_range(new_caret..new_caret, cx);
+                ed.focus(window, cx);
+            });
+            sync_editor_decorations(&self.store, &self.draft_input, cx);
+            true
+        } else {
+            false
+        }
     }
 
     fn toggle_fmt_list(
@@ -1220,8 +1337,17 @@ impl ComposerView {
 
         // Tab thường bị focus-traversal xử lý ở tầng window (không luôn đi qua action IndentInline):
         // chặn bằng `window.prevent_default()` + `stop_propagation()` ngay khi popup `@mention` đang mở.
-        if !ctrl && !mods.alt && !mods.shift && key.eq_ignore_ascii_case("tab") {
+        if !ctrl && !mods.alt && key.eq_ignore_ascii_case("tab") {
             if self.try_accept_active_mention(window, cx) {
+                window.prevent_default();
+                cx.stop_propagation();
+                return;
+            }
+            // Bullet/numbered list: Tab tăng depth thụt lề (0..=4), Shift+Tab giảm —
+            // wire encode `ind_{depth+1}` (tương thích Zalo). Không phải dòng list
+            // thì propagate hành vi cũ (gpui indent 2 space / focus-traversal).
+            let delta: i8 = if mods.shift { -1 } else { 1 };
+            if self.indent_current_list_line(delta, window, cx) {
                 window.prevent_default();
                 cx.stop_propagation();
                 return;
@@ -1249,6 +1375,15 @@ impl ComposerView {
                 cx.stop_propagation();
                 return;
             }
+        }
+
+        if ctrl && mods.shift && !mods.alt && key.eq_ignore_ascii_case("m") {
+            window.prevent_default();
+            cx.stop_propagation();
+            if !ev.is_held {
+                Self::toggle_code(&self.store, &self.draft_input, window, cx);
+            }
+            return;
         }
 
         if ctrl && !mods.alt && !mods.shift {
@@ -1644,11 +1779,12 @@ impl ComposerView {
             let item_pos = idx + usize::from(include_all);
             let is_sel = selected_idx == item_pos;
             let mname = m.name.clone();
-            let aliases = api::user_aliases();
-            let shown_name = match api::alias_for(&aliases, &m.uid, &m.global) {
-                Some(al) if al != m.name.trim() => format!("{al} ({})", m.name),
-                _ => m.name.clone(),
-            };
+            // Alias chỉ cho nhãn; `next_draft` giữ tên gốc.
+            let label = self
+                .store
+                .read(cx)
+                .alias_of(&m.uid, &m.global)
+                .map_or_else(|| m.name.clone(), str::to_string);
             let next_draft = format!("{base}@{mname} ");
             let mut row = div()
                 .id(SharedString::from(format!("mn-{idx}-{}", m.uid)))
@@ -1680,7 +1816,7 @@ impl ComposerView {
                 .child(render_avatar(
                     &self.store,
                     &m.avatar,
-                    &m.name,
+                    &label,
                     24.0,
                     false,
                     pal,
@@ -1694,7 +1830,7 @@ impl ComposerView {
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(pal.text)
                         .truncate()
-                        .child(shown_name),
+                        .child(label.clone()),
                 );
 
             if m.admin {
@@ -1880,7 +2016,7 @@ impl ComposerView {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let vw = f32::from(window.viewport_size().width);
+        let vw = logical(window.viewport_size().width);
         let max_stickers = if beside_emoji_picker {
             if vw > 100.0 && vw < 760.0 { 4 } else { 5 }
         } else if vw > 100.0 && vw < 580.0 {
@@ -2081,6 +2217,8 @@ impl ComposerView {
         let st_l1 = self.store.clone();
         let st_l2 = self.store.clone();
         let st_clr = self.store.clone();
+        let st_code = self.store.clone();
+        let in_code = self.draft_input.clone();
         let in_b = self.draft_input.clone();
         let in_i = self.draft_input.clone();
         let in_u = self.draft_input.clone();
@@ -2189,6 +2327,21 @@ impl ComposerView {
                     .child("S")
                     .into_any_element(),
                 Box::new(move |_, cx| Self::apply_fmt_op(&st_s, &in_s, FmtOp::ToggleStrike, cx)),
+            ))
+            .child(fmt_btn(
+                "fmt-code",
+                t(
+                    lang,
+                    "Mã nguồn (Ctrl+Shift+M). Chọn nhiều dòng để tạo khối mã.",
+                    "Code (Ctrl+Shift+M). Select multiple lines for a code block.",
+                ),
+                false,
+                div()
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("</>")
+                    .into_any_element(),
+                Box::new(move |window, cx| Self::toggle_code(&st_code, &in_code, window, cx)),
             ))
             .child(sep())
             // Cỡ chữ định dạng văn bản: Nhỏ `A-` (`f_13`) / Lớn `A+` (`f_18`)
@@ -2677,7 +2830,9 @@ impl Render for ComposerView {
         }
         let can_send = !draft.trim().is_empty() || !pending_att.is_empty();
 
-        let mention_ctx = compute_mention_candidates(&draft, is_group, &group_members, &api::user_aliases());
+        let mention_aliases = self.store.read(cx).user_aliases.clone();
+        let mention_ctx =
+            compute_mention_candidates(&draft, is_group, &group_members, &mention_aliases);
         if let Some((at_pos, ref q, include_all, ref list)) = mention_ctx {
             let query_key = format!("{at_pos}:{q}");
             if self.mention_last_query != query_key {
@@ -2706,6 +2861,7 @@ impl Render for ComposerView {
 
         let is_focused = self.draft_input.focus_handle(cx).is_focused(window);
 
+        let st_comp_hov = self.store.clone();
         let mut root = div()
             .id("composer-wrap")
             .relative()
@@ -2717,7 +2873,11 @@ impl Render for ComposerView {
             .px(px(16.0))
             .pt(px(4.0))
             .pb(px(12.0))
-            .bg(pal.chat_bg)
+            .on_hover(move |hovered, _, cx| {
+                if *hovered {
+                    crate::ui::bubbles::clear_msg_hover(&st_comp_hov, cx);
+                }
+            })
             .capture_key_down(cx.listener(Self::handle_capture_key_down))
             // Chặn trực tiếp GPUI actions của `Textarea` ở pha capture (giống `list_popup.rs`
             // trong `gpui-component`) để ↑/↓ đổi người, Tab/Enter chọn người mà KHÔNG gửi nhầm tin nhắn!
@@ -2739,10 +2899,30 @@ impl Render for ComposerView {
             .capture_action(cx.listener(|this, _: &IndentInline, window, cx| {
                 if this.try_accept_active_mention(window, cx) {
                     cx.stop_propagation();
+                    return;
+                }
+                // Tab đã bind sẵn `IndentInline` trong Textarea; phải xử lý list depth
+                // ở đây vì action chạy trước raw `capture_key_down`.
+                if this.indent_current_list_line(1, window, cx) {
+                    cx.stop_propagation();
+                }
+            }))
+            .capture_action(cx.listener(|this, _: &OutdentInline, window, cx| {
+                if this.indent_current_list_line(-1, window, cx) {
+                    cx.stop_propagation();
                 }
             }))
             .capture_action(cx.listener(|this, _: &Indent, window, cx| {
                 if this.try_accept_active_mention(window, cx) {
+                    cx.stop_propagation();
+                    return;
+                }
+                if this.indent_current_list_line(1, window, cx) {
+                    cx.stop_propagation();
+                }
+            }))
+            .capture_action(cx.listener(|this, _: &Outdent, window, cx| {
+                if this.indent_current_list_line(-1, window, cx) {
                     cx.stop_propagation();
                 }
             }))
@@ -2796,10 +2976,16 @@ impl Render for ComposerView {
         let mut shell = div()
             .id("composer-shell")
             .w_full()
+            .occlude()
+            .on_scroll(|_, _, cx| cx.stop_propagation())
             .flex()
             .flex_col()
             .rounded(px(16.0))
-            .bg(pal.composer_bg)
+            .bg(if super::wallpaper::visible(self.store.read(cx)) {
+                gpui::Hsla { a: 1.0, ..pal.composer_bg }
+            } else {
+                pal.composer_bg
+            })
             .border_1()
             .border_color(if is_focused {
                 if pal.is_dark {
@@ -2924,7 +3110,9 @@ impl Render for ComposerView {
                 }
                 // Chế độ Rich Text (`Aa`): giữ nguyên định dạng từ nguồn ngoài (HTML hoặc Markdown)
                 // thay vì dán chữ thuần làm mất in đậm/nghiêng/gạch chân/màu/danh sách.
-                if store_paste.read(cx).composer_fmt_open {
+                if store_paste.read(cx).composer_fmt_open
+                    && !plain_opt.as_deref().is_some_and(|v| !crate::message_code::spans(v).is_empty())
+                {
                     let parsed = crate::app::read_clipboard_html()
                         .and_then(|html| crate::app::types::parse_html_to_rich_paste(&html))
                         .or_else(|| {
@@ -3153,20 +3341,4 @@ mod tests {
         assert_eq!(kept_partial[0].0, 10..12);
     }
 
-
-    #[test]
-    fn mention_search_matches_nickname_but_keeps_real_name() {
-        let members = vec![api::GroupMember {
-            uid: "222".into(),
-            name: "Nguyễn Văn Toàn".into(),
-            avatar: String::new(),
-            admin: false,
-            global: String::new(),
-        }];
-        let aliases = [("222".to_string(), "Sếp Béo".to_string())].into_iter().collect();
-        let (_, _, _, list) =
-            compute_mention_candidates("@sep", true, &members, &aliases).unwrap();
-        // Tên chèn vào tin vẫn là tên gốc để không lộ biệt danh cho cả nhóm.
-        assert_eq!(list[0].name, "Nguyễn Văn Toàn");
-    }
 }

@@ -9,9 +9,10 @@ use std::hash::{Hash, Hasher};
 use std::sync::{OnceLock, RwLock};
 
 use gpui::prelude::*;
+use crate::ui::zoom::px;
 use gpui::{
     AnyElement, App, AsyncApp, ElementId, Entity, FontWeight, ImageSource, MouseButton, ObjectFit,
-    SharedString, Window, div, img, linear_color_stop, linear_gradient, px,
+    SharedString, Window, div, img, linear_color_stop, linear_gradient,
 };
 use zalo_app::rich::{
     RichBlock, RichGreeting, RichInline, RichMessage, RichSource, banner_for_theme, fallback_image,

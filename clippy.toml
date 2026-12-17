@@ -1,0 +1,3 @@
+disallowed-methods = [
+    { path = "gpui::px", reason = "Use crate::ui::zoom::px for design dimensions and zoom::logical for window coordinates." },
+]

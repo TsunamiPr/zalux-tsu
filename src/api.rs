@@ -50,6 +50,29 @@ pub fn current_session_gen() -> u64 {
     core().current_session_gen()
 }
 
+pub fn wallpaper_db_gen() -> u64 {
+    core().db.current_db_gen()
+}
+
+pub use zalo_app::db::wallpaper::{Effects as WallpaperEffects, MAX_BYTES as WALLPAPER_MAX_BYTES};
+
+pub fn load_wallpaper(
+    uid: &str,
+    db_gen: u64,
+    tid: Option<&str>,
+) -> Result<Option<(Vec<u8>, WallpaperEffects)>, String> {
+    core().db.wallpaper(uid, db_gen, tid)
+}
+
+pub fn save_wallpaper(
+    uid: &str,
+    db_gen: u64,
+    tid: Option<&str>,
+    value: Option<(&[u8], WallpaperEffects)>,
+) -> Result<(), String> {
+    core().db.set_wallpaper(uid, db_gen, tid, value)
+}
+
 pub fn take_events() -> Option<UnboundedReceiver<(String, Value)>> {
     shared().events.lock().ok()?.take()
 }
@@ -138,37 +161,6 @@ pub struct GroupMember {
     pub avatar: String,
     pub global: String,
     pub admin: bool,
-}
-
-/// Biệt danh người dùng đã đặt (uid → biệt danh). Đệm 2 giây để render không chạm DB mỗi khung hình.
-pub fn user_aliases() -> std::sync::Arc<HashMap<String, String>> {
-    type Cache = Option<(std::time::Instant, std::sync::Arc<HashMap<String, String>>)>;
-    static CACHE: std::sync::Mutex<Cache> = std::sync::Mutex::new(None);
-    let mut slot = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((at, map)) = slot.as_ref() {
-        if at.elapsed() < std::time::Duration::from_secs(2) {
-            return map.clone();
-        }
-    }
-    let map: std::sync::Arc<HashMap<String, String>> = std::sync::Arc::new(
-        core()
-            .db
-            .setting("user_aliases")
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default(),
-    );
-    *slot = Some((std::time::Instant::now(), map.clone()));
-    map
-}
-
-/// Biệt danh của một người theo uid (hoặc id toàn cục), nếu có.
-pub fn alias_for<'a>(aliases: &'a HashMap<String, String>, uid: &str, global: &str) -> Option<&'a str> {
-    [uid, global]
-        .iter()
-        .filter(|k| !k.is_empty())
-        .find_map(|k| aliases.get(*k))
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
 }
 
 /// Chỉ mục tra cứu thành viên nhóm `O(1)` dùng chung qua `Arc<GroupMemberIndex>` trên `AppStore`
@@ -348,6 +340,16 @@ pub struct QuoteMeta {
     pub media_type: String,
 }
 
+#[derive(Clone, PartialEq, Debug)]
+pub struct PendingText {
+    pub client_id: i64,
+    pub thread_id: String,
+    pub session_gen: u64,
+    pub quote: Option<Value>,
+    pub mentions: Option<Value>,
+    pub styles: Option<Value>,
+}
+
 #[derive(Clone, PartialEq, Debug, Default)]
 pub struct Message {
     pub id: String,
@@ -376,6 +378,8 @@ pub struct Message {
     pub pending: bool,
     /// Gửi lỗi (giữ bubble để thử lại).
     pub failed: bool,
+    /// Chỉ giữ trong RAM khi chờ gửi hoặc chờ người dùng thử lại.
+    pub retry_text: Option<std::sync::Arc<PendingText>>,
     /// Nội dung rich đã giải mã cho tin OA/ZInstant/webcontent/action-list.
     /// `None` = render text thường. Xem `zalo_app::rich` + `ui::rich::RichCard`.
     pub rich: Option<zalo_app::rich::RichMessage>,
@@ -2201,6 +2205,7 @@ pub fn message_from_row(v: &Value) -> Message {
         mentions,
         pending: false,
         failed: false,
+        retry_text: None,
         rich,
         rtf,
         delivered: bool_of(v, "delivered"),
@@ -2949,6 +2954,27 @@ pub async fn send_text_full(
         .await?;
     invalidate_thread_msg_cache(tid);
     Ok(sent_ids(&v))
+}
+
+pub async fn send_pending_text(
+    text: &str,
+    pending: &PendingText,
+) -> Result<(String, bool), String> {
+    if current_session_gen() != pending.session_gen {
+        return Err("Phiên đăng nhập đã thay đổi".into());
+    }
+    let (v, without_quote) = core()
+        .send_text_with_id(
+            &pending.thread_id,
+            text,
+            pending.client_id,
+            pending.quote.clone(),
+            pending.mentions.clone(),
+            pending.styles.clone(),
+        )
+        .await?;
+    invalidate_thread_msg_cache(&pending.thread_id);
+    Ok((sent_ids(&v).1, without_quote))
 }
 
 pub async fn mark_seen(tid: &str) -> Result<(), String> {
@@ -4272,6 +4298,14 @@ pub async fn save_media(url: &str, name_hint: &str) -> Result<String, String> {
     save_media_for_thread("", "", "", url, name_hint).await
 }
 
+/// #84: buộc tải lại media (xoá cache hỏng + tải lại từ CDN) cho nút "Tải lại".
+pub async fn redownload_media(url: &str, name_hint: &str) -> Result<String, String> {
+    let path = core()
+        .force_redownload_media("", "", "", url, name_hint)
+        .await?;
+    Ok(path.to_string_lossy().to_string())
+}
+
 /// Xuất (Save As) media/tệp ra đường dẫn do người dùng chọn (ưu tiên copy từ kho tài khoản nếu đã tải).
 pub async fn export_media_to_path(
     thread_id: &str,
@@ -4299,6 +4333,16 @@ pub fn next_download_file_name(dir: &std::path::Path, desired_name: &str) -> Str
 /// File đã từng tải về máy trong kho tài khoản (`local_files`, fallback `downloads/` cũ).
 pub async fn lookup_saved_file(title: &str, href: &str) -> Option<String> {
     core().saved_file(title, href)
+}
+
+/// Nạp bản đồ URL → đường dẫn đã lưu ngoài kho nội bộ (per-account, bền qua restart).
+pub fn load_saved_file_records(uid: &str) -> std::collections::HashMap<String, String> {
+    core().load_saved_file_records(uid)
+}
+
+/// Ghi nhớ đường dẫn đã lưu cho URL (gọi trên luồng nền — có I/O file JSON).
+pub fn remember_saved_file(uid: &str, url: &str, path: &str) {
+    core().remember_saved_file_record(uid, url, path);
 }
 
 /// Ghi nhận thư mục đã giải nén trên máy vào bảng `local_files` (`kind = "folder"`).
@@ -5056,6 +5100,11 @@ fn user_profile_from(v: &Value) -> UserProfileDetail {
 
 pub async fn user_profile(uid: &str) -> Result<UserProfileDetail, String> {
     core().user_profile(uid).await.map(|v| user_profile_from(&v))
+}
+
+/// Map uid -> alias; có thể chạm đĩa, gọi trong `spawn_bg`.
+pub fn user_aliases() -> HashMap<String, String> {
+    core().cached_aliases_for_session()
 }
 
 pub async fn friends_list() -> Result<Vec<FriendItem>, String> {

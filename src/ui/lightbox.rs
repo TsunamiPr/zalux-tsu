@@ -17,10 +17,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::prelude::*;
+use crate::ui::zoom::{logical, px};
 use gpui::{
     AnyElement, App, AsyncApp, Context, Entity, FocusHandle, Focusable, FontWeight, ImageSource,
     KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit,
-    RenderImage, ScrollDelta, ScrollEvent, SharedString, Subscription, Window, div, img, px,
+    RenderImage, ScrollDelta, ScrollEvent, SharedString, Subscription, Window, div, img,
     relative,
 };
 use gpui_component::tooltip::Tooltip;
@@ -643,8 +644,8 @@ impl Render for LightboxView {
 
         // Tính kích thước khung sân khấu từ viewport thực tế của cửa sổ.
         let vp = window.viewport_size();
-        let vw = f32::from(vp.width).max(640.0);
-        let vh = f32::from(vp.height).max(480.0);
+        let vw = logical(vp.width).max(1.0);
+        let vh = logical(vp.height).max(1.0);
         let vid_fs = is_video && self.video_fullscreen;
         let top_bar_h = if vid_fs { 0.0_f32 } else { 56.0_f32 };
         let strip_h = if vid_fs {
@@ -654,11 +655,11 @@ impl Render for LightboxView {
         } else {
             20.0_f32
         };
-        let stage_w = if vid_fs { vw } else { (vw - 128.0).max(320.0) };
+        let stage_w = if vid_fs { vw } else { (vw - 128.0).max(1.0) };
         let stage_h = if vid_fs {
             vh
         } else {
-            (vh - top_bar_h - strip_h - 24.0).max(240.0)
+            (vh - top_bar_h - strip_h - 24.0).max(1.0)
         };
 
         // --- Thanh công cụ trên ---
@@ -782,14 +783,11 @@ impl Render for LightboxView {
             None,
             move |_, cx| {
                 let name = m::file_name_hint(kind_hint, "", &url_dl);
-                chat_actions::open_or_download_file(
-                    st_dl.clone(),
-                    url_dl.clone(),
-                    name,
-                    String::new(),
-                    false,
-                    cx,
-                );
+                if is_video {
+                    chat_actions::open_or_download_file(st_dl.clone(), url_dl.clone(), name, String::new(), false, cx);
+                } else {
+                    chat_actions::download_file_save_as(st_dl.clone(), url_dl.clone(), name, cx);
+                }
             },
         ));
 
@@ -873,15 +871,11 @@ impl Render for LightboxView {
             } else {
                 None
             };
-            let avail_w = if vid_fs {
-                (vw - 16.0).max(360.0)
-            } else {
-                (vw - 88.0).max(360.0)
-            };
+            let avail_w = (vw - if vid_fs { 16.0 } else { 88.0 }).max(1.0);
             let avail_h = if vid_fs {
-                (vh - 68.0).max(240.0)
+                (vh - 68.0).max(1.0)
             } else {
-                (vh - top_bar_h - strip_h - 76.0).max(260.0)
+                (vh - top_bar_h - strip_h - 76.0).max(1.0)
             };
             // Tính khung hình vừa khít tỷ lệ thật của video để phóng to tối đa theo màn xem
             // (cả video ngang 16:9 lẫn video dọc 9:16), không bó hẹp 1080×680 như trước.
@@ -890,8 +884,8 @@ impl Render for LightboxView {
                 let fh = snap.height as f32;
                 let scale = (avail_w / fw).min(avail_h / fh);
                 (
-                    (fw * scale).round().clamp(220.0, avail_w),
-                    (fh * scale).round().clamp(220.0, avail_h),
+                    (fw * scale).round().max(220.0).min(avail_w),
+                    (fh * scale).round().max(220.0).min(avail_h),
                 )
             } else {
                 (avail_w, avail_h)
@@ -969,9 +963,16 @@ impl Render for LightboxView {
 
             // Lớp phủ Play / Loading / Lỗi ngay giữa khung video
             if let Some(err) = snap.error.as_ref() {
+                let st_retry = self.store.clone();
+                let this_lb = cx.entity();
+                let url_retry = self.video_url.clone();
                 canvas = canvas.child(
                     div()
                         .absolute()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap(px(8.0))
                         .px(px(16.0))
                         .py(px(10.0))
                         .rounded(px(10.0))
@@ -980,7 +981,72 @@ impl Render for LightboxView {
                         .border_color(hexa(0xf05d67, 0.45))
                         .text_size(px(12.5))
                         .text_color(hex(0xffb8be))
-                        .child(err.clone()),
+                        .child(err.clone())
+                        // #84: nút "Tải lại" — xoá cache hỏng + tải lại từ CDN rồi phát lại ngay
+                        .child(
+                            div()
+                                .id("video-retry-btn")
+                                .px(px(12.0))
+                                .py(px(5.0))
+                                .rounded(px(8.0))
+                                .bg(hexa(0xf05d67, 0.18))
+                                .border_1()
+                                .border_color(hexa(0xf05d67, 0.55))
+                                .text_color(hex(0xffe2e4))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(hexa(0xf05d67, 0.32)))
+                                .child(t(lang, "Tải lại", "Redownload"))
+                                .on_click(move |_, _, cx| {
+                                    let st = st_retry.clone();
+                                    let this = this_lb.clone();
+                                    let url_dl = url_retry.clone();
+                                    let url_play = url_retry.clone();
+                                    // #0110: dừng pipeline ffmpeg + nhả file cache TRƯỚC khi
+                                    // xoá (Windows khoá file đang phát) và hiện trạng thái tải lại.
+                                    let _ = this.update(cx, |lb, _| {
+                                        lb.video_player.stop();
+                                        lb.video_player.set_loading(true);
+                                    });
+                                    cx.spawn(async move |cx: &mut AsyncApp| {
+                                        // Hint tên file thực tế — path URL Zalo kiểu `/download?...`
+                                        // không có đuôi, hint rỗng làm sanitize_download_name trả rỗng → retry fail.
+                                        let hint = m::file_name_hint("video", "", &url_dl);
+                                        let res = spawn_bg(async move {
+                                            api::redownload_media(&url_dl, &hint).await
+                                        })
+                                        .await
+                                        .map_err(|e| e.to_string())
+                                        .and_then(|r| r);
+                                        match res {
+                                            Err(e) => {
+                                                let _ = this.update(cx, |lb, _| {
+                                                    // Chỉ gắn lỗi lại nếu vẫn đang xem đúng video này;
+                                                    // user đã chuyển media/đóng lightbox thì không phá state mới.
+                                                    if lb.video_url == url_play {
+                                                        lb.video_player.set_error(e.clone());
+                                                    }
+                                                });
+                                                let _ = st.update(cx, |s, cx| {
+                                                    s.show_toast(e, true, cx);
+                                                });
+                                            }
+                                            Ok(_) => {
+                                                let _ = this.update(cx, |lb, cx| {
+                                                    // #0110: lightbox đã đóng (`video_url` rỗng) hoặc
+                                                    // user chuyển sang media khác trong lúc tải →
+                                                    // không phát lại video cũ khi cửa sổ đã ẩn.
+                                                    if lb.video_url != url_play {
+                                                        return;
+                                                    }
+                                                    lb.video_player.stop();
+                                                    lb.start_video_for_url(url_play, cx);
+                                                });
+                                            }
+                                        }
+                                    })
+                                    .detach();
+                                }),
+                        ),
                 );
             } else if snap.loading {
                 canvas = canvas.child(
@@ -1445,8 +1511,8 @@ impl Render for LightboxView {
             .overflow_hidden()
             .on_mouse_down(MouseButton::Right, move |ev, _, cx| {
                 cx.stop_propagation();
-                let x = f32::from(ev.position.x) as f64;
-                let y = f32::from(ev.position.y) as f64;
+                let x = logical(ev.position.x) as f64;
+                let y = logical(ev.position.y) as f64;
                 let u = rctx_url.clone();
                 let th = rctx_thumb.clone();
                 let tid = rctx_tid.clone();
@@ -1505,8 +1571,8 @@ impl Render for LightboxView {
                 cx.listener(move |this, ev: &MouseDownEvent, _window, cx| {
                     cx.stop_propagation();
                     let on_media = std::mem::take(&mut this.down_on_media);
-                    let mx = f32::from(ev.position.x) as f64;
-                    let my = f32::from(ev.position.y) as f64;
+                    let mx = logical(ev.position.x) as f64;
+                    let my = logical(ev.position.y) as f64;
                     this.backdrop_down_pos = if !on_media && this.zoom <= 1.01 {
                         Some((mx, my))
                     } else {
@@ -1540,8 +1606,8 @@ impl Render for LightboxView {
                     cx.notify();
                     return;
                 }
-                let mx = f32::from(ev.position.x) as f64;
-                let my = f32::from(ev.position.y) as f64;
+                let mx = logical(ev.position.x) as f64;
+                let my = logical(ev.position.y) as f64;
                 this.pan_x = m::clamp_pan(tx0 + (mx - sx));
                 this.pan_y = m::clamp_pan(ty0 + (my - sy));
                 cx.notify();
@@ -1568,8 +1634,8 @@ impl Render for LightboxView {
                 cx.stop_propagation();
                 let down_pos = this.backdrop_down_pos.take();
                 let is_clean_backdrop_click = down_pos.is_some_and(|(x0, y0)| {
-                    let x1 = f32::from(ev.position().x) as f64;
-                    let y1 = f32::from(ev.position().y) as f64;
+                    let x1 = logical(ev.position().x) as f64;
+                    let y1 = logical(ev.position().y) as f64;
                     (x1 - x0).abs() <= 6.0 && (y1 - y0).abs() <= 6.0
                 });
                 if !is_clean_backdrop_click {
@@ -1761,8 +1827,8 @@ impl Render for LightboxView {
                                 })
                                 .on_mouse_down(MouseButton::Left, move |ev, _, cx| {
                                     cx.stop_propagation();
-                                    let x = f32::from(ev.position.x) as f64;
-                                    let y = f32::from(ev.position.y) as f64;
+                                    let x = logical(ev.position.x) as f64;
+                                    let y = logical(ev.position.y) as f64;
                                     st_pick.update(cx, |s, cx| {
                                         let same = s.react_for == Some(msg_idx);
                                         s.close_popovers();

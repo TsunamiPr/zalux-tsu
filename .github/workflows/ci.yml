@@ -94,14 +94,21 @@ jobs:
           try {
             Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, "$env:USERPROFILE\.cargo" -ErrorAction SilentlyContinue
           } catch {}
-      - name: Build binary (catches MSVC linker/resource errors), test & clippy
+      - name: Build binary (catches MSVC linker/resource errors)
         shell: pwsh
-        run: |
-          cargo build --bin zalux-r
-          cargo test -p zalo-media --lib
-          cargo clippy --bin zalux-r -- -D clippy::correctness -D clippy::let_underscore_future
+        run: cargo build --bin zalux-r
+      - name: Test zalux-r
+        shell: pwsh
+        run: cargo test --bin zalux-r -- --skip live
+      - name: Test zalo-media
+        shell: pwsh
+        run: cargo test -p zalo-media --lib
       - name: Test session restore and logout
+        shell: pwsh
         run: "cargo test -p zalo-app --lib session::tests::"
+      - name: Clippy
+        shell: pwsh
+        run: "cargo clippy --bin zalux-r -- -D clippy::correctness -D clippy::let_underscore_future"
 
   macos:
     name: macOS (build, test, clippy)

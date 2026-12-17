@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<policyconfig>
+  <vendor>Zalux</vendor>
+  <action id="io.zalux.ZaluxR.unlock">
+    <description>Unlock Zalux</description>
+    <description xml:lang="vi">Mở khoá Zalux</description>
+    <message>Authenticate to unlock Zalux</message>
+    <message xml:lang="vi">Xác thực để mở khoá Zalux</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_self</allow_active>
+    </defaults>
+  </action>
+</policyconfig>

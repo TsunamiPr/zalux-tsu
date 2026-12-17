@@ -12,10 +12,11 @@ use std::sync::{OnceLock, RwLock};
 use std::time::Duration;
 
 use gpui::prelude::*;
+use crate::ui::zoom::{logical, px};
 use gpui::{
     Animation, AnimationExt as _, AnyElement, App, BoxShadow, Context, ElementId, Entity,
     FontWeight, Hsla, ImageSource, MouseButton, ObjectFit, Render, SharedString, Window, div, img,
-    point, px,
+    point,
 };
 
 use crate::api;
@@ -460,8 +461,8 @@ pub fn render_reaction_pills(
             })
             .on_mouse_down(MouseButton::Right, move |ev, _, cx| {
                 cx.stop_propagation();
-                let x = f32::from(ev.position.x) as f64;
-                let y = f32::from(ev.position.y) as f64;
+                let x = logical(ev.position.x) as f64;
+                let y = logical(ev.position.y) as f64;
                 st_ctx.update(cx, |s, cx| {
                     s.close_popovers();
                     s.react_at = (x, y);

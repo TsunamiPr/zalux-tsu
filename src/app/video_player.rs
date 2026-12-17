@@ -648,14 +648,31 @@ fn run_video_decode_loop(
         }
 
         if stdout.read_exact(&mut scratch).is_err() {
-            // Hết video (EOF)
+            // EOF: hết video bình thường, hoặc ffmpeg thoát SỚM (file hỏng/cache rác/
+            // codec lỗi — #84). Nếu chưa decode được frame nào thì chắc chắn không phải
+            // kết thúc bình thường → surface lỗi rõ thay vì im lặng như "kết thúc".
             if let Ok(mut s) = shared_ref.lock() {
                 if gen_ref.load(Ordering::SeqCst) == my_gen {
                     playing_ref.store(false, Ordering::SeqCst);
                     s.loading = false;
-                    s.ended = true;
-                    if duration > 0.0 {
-                        s.position = duration;
+                    // Ngoại lệ false-positive: tua sát cuối (probe duration > stream thật
+                    // rất phổ biến với container overhead) — ffmpeg -ss sát cuối cho
+                    // EOF 0 frame, đó là "ended" chứ không phải lỗi (#84 audit).
+                    let near_end = duration > 0.0 && start_sec >= duration - 1.0;
+                    if frame_idx == 0 && !near_end {
+                        s.error = Some(
+                            "Không đọc được nội dung video (tệp lỗi hoặc codec không hỗ trợ). Thử “Tải lại”."
+                                .to_string(),
+                        );
+                        eprintln!(
+                            "[video] ffmpeg EOF với 0 frame decode: path={} w={width} h={height} fps={fps} start={start_sec}",
+                            path.display()
+                        );
+                    } else {
+                        s.ended = true;
+                        if duration > 0.0 {
+                            s.position = duration;
+                        }
                     }
                 }
             }

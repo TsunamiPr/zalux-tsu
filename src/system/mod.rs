@@ -3,9 +3,9 @@
 //! lưu trữ hình học cửa sổ cho giao diện GPUI thuần Rust.
 
 pub mod appicon;
+pub mod auth;
 pub mod dock_badge;
 pub mod notification;
-pub mod proxy_store;
 pub mod single_instance;
 pub mod sound;
 pub mod voice;
@@ -122,16 +122,17 @@ impl SystemManager {
         tray::set_window_focused(focused);
     }
 
-    /// Lưu hình học cửa sổ GPUI (logical size & maximized state) — tự bỏ qua nếu là cửa sổ login.
-    pub fn save_window_geometry(width: f64, height: f64, maximized: bool) {
-        if width < 700.0 || height < 480.0 {
+    /// Lưu hình học cửa sổ GPUI (logical size, vị trí & maximized state) — tự bỏ qua nếu là cửa sổ login.
+    pub fn save_window_geometry((width, height, maximized, origin): WindowGeom) {
+        if width < 500.0 || height < 560.0 {
             return;
         }
         let state = window_state::WindowState {
             width: width.round().max(500.0) as u32,
             height: height.round().max(560.0) as u32,
-            x: 0,
-            y: 0,
+            x: origin.0.round() as i32,
+            y: origin.1.round() as i32,
+            has_position: true,
             scale: 1.0,
             maximized,
         };
@@ -149,6 +150,10 @@ pub struct StartupWindowPlan {
     pub min_h: f64,
     pub maximized: bool,
     pub bg_rgba: (u8, u8, u8, u8),
+}
+
+pub fn should_start_hidden(start_minimized: bool, has_session: bool, tray_available: bool) -> bool {
+    start_minimized && has_session && tray_available
 }
 
 pub fn startup_window_plan() -> StartupWindowPlan {
@@ -221,6 +226,27 @@ pub fn saved_chat_window_size() -> (f64, f64, bool) {
     }
 }
 
+/// Hình học cửa sổ: (rộng, cao, đang phóng to, (x, y)), toàn bộ logical.
+pub type WindowGeom = (f64, f64, bool, (f64, f64));
+
+/// Hình học cửa sổ lúc chưa phóng to: `window_bounds()` trả về kích thước/vị trí windowed ngay cả khi
+/// đang phóng to (khác `viewport_size()` là cả màn hình), nên không ghi đè kích thước windowed.
+pub fn window_geometry(window: &gpui::Window) -> WindowGeom {
+    let b = window.window_bounds().get_bounds();
+    (
+        f32::from(b.size.width) as f64,
+        f32::from(b.size.height) as f64,
+        window.is_maximized(),
+        (f32::from(b.origin.x) as f64, f32::from(b.origin.y) as f64),
+    )
+}
+
+/// Vị trí cửa sổ chat đã lưu lần đóng trước. `None` nếu chưa lưu (state cũ không có vị trí).
+pub fn saved_chat_window_origin() -> Option<(f64, f64)> {
+    let saved = window_state::load_window_state(&window_state::shell_data_dir());
+    (saved.is_chat_layout() && saved.has_position).then(|| saved.logical_position())
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct IncomingMessage {
     pub thread_id: String,
@@ -244,6 +270,16 @@ pub fn window_focused() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hidden_start_requires_opt_in_session_and_tray() {
+        for flags in 0..8 {
+            assert_eq!(
+                should_start_hidden(flags & 1 != 0, flags & 2 != 0, flags & 4 != 0),
+                flags == 7
+            );
+        }
+    }
 
     #[test]
     fn startup_grace_only_when_boot_noted() {

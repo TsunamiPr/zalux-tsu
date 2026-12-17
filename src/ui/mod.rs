@@ -1,6 +1,9 @@
 //! Root GPUI Shell và điều phối toàn bộ giao diện Zalux (3-pane + Login + Overlays + Cửa sổ cuộc gọi).
 
+#![deny(clippy::disallowed_methods)]
+
 pub mod active_call_window;
+pub mod app_lock;
 pub mod bubbles;
 pub mod call;
 pub mod call_window;
@@ -15,10 +18,10 @@ pub mod lightbox;
 pub mod login;
 pub mod media;
 pub mod menu;
+pub mod mobile_dock;
 pub mod modals;
 pub mod picker;
 pub mod profile;
-pub mod proxy_panel;
 pub mod rail;
 pub mod reaction;
 pub mod rich;
@@ -30,13 +33,17 @@ pub mod sidebar_edge;
 pub mod contact_manager;
 pub mod storage_modal;
 pub mod theme;
+pub mod stepped_slider;
+pub mod wallpaper;
+pub mod zoom;
 
 use std::time::Duration;
 
 use gpui::prelude::FluentBuilder as _;
+use crate::ui::zoom::{logical, px};
 use gpui::{
     Animation, AnimationExt as _, BoxShadow, MouseButton, StatefulInteractiveElement as _,
-    StyledImage as _, div, ease_out_quint, point, px, size,
+    StyledImage as _, div, ease_out_quint, point,
     App, AppContext, Context, Entity, FocusHandle, Focusable, InteractiveElement, IntoElement,
     KeyDownEvent, ParentElement, Render, Styled, Subscription, Window,
 };
@@ -44,8 +51,9 @@ use gpui::{
 use crate::app::{chat_actions, AppEvent, AppStore};
 use crate::system;
 
-/// Ngưỡng thu gọn cột danh sách (sidebar) sang ngăn kéo nổi overlay phủ lên màn hoạt động.
+/// Ngưỡng thu gọn cột danh sách (sidebar) sang giao diện một khung mobile (< 900px).
 const COMPACT_SIDEBAR_BP: f64 = 900.0;
+pub(crate) const MOBILE_BP: f64 = COMPACT_SIDEBAR_BP;
 /// Ngưỡng chuyển bảng Thông tin hội thoại (Info) sang ngăn kéo nổi phủ mép phải khung chat.
 const OVERLAY_INFO_BP: f64 = 1160.0;
 
@@ -72,8 +80,10 @@ pub struct RootShell {
     contact_manager: Entity<contact_manager::ContactManagerModalView>,
     lightbox: Entity<lightbox::LightboxView>,
     modals: Entity<modals::GlobalModalsView>,
-    login_proxy: Entity<proxy_panel::ProxyPanelView>,
-    pending_geom: Option<(f64, f64, bool)>,
+    mobile_dock: Entity<mobile_dock::MobileDockView>,
+    mobile_view: u8,
+    mobile_view_gen: u64,
+    pending_geom: Option<system::WindowGeom>,
     geom_save_seq: u64,
     last_title_unread: i64,
     last_window_title: String,
@@ -151,11 +161,12 @@ impl RootShell {
             cx.new(|cx| contact_manager::ContactManagerModalView::new(store.clone(), window, cx));
         let lightbox = cx.new(|cx| lightbox::LightboxView::new(store.clone(), cx));
         let modals = cx.new(|cx| modals::GlobalModalsView::new(store.clone(), window, cx));
-        let login_proxy =
-            cx.new(|cx| proxy_panel::ProxyPanelView::new(store.clone(), true, window, cx));
+        let mobile_dock = cx.new(|cx| mobile_dock::MobileDockView::new(store.clone(), cx));
 
+        crate::app::wallpaper::sync(&store, cx);
         let mut subs = Vec::new();
         subs.push(cx.observe_in(&store, window, |this, _, window, cx| {
+            crate::app::wallpaper::sync(&this.store, cx);
             let unread = this.store.read(cx).unread_total();
             if unread != this.last_title_unread {
                 this.last_title_unread = unread;
@@ -168,11 +179,11 @@ impl RootShell {
         subs.push(cx.subscribe_in(
             &store,
             window,
-            |_this, _store, ev: &AppEvent, window, cx| match ev {
+            |this, _store, ev: &AppEvent, window, cx| match ev {
                 AppEvent::LoggedInChanged(logged_in) => {
                     if *logged_in {
                         let (w, h, max) = system::saved_chat_window_size();
-                        window.resize(size(px(w as f32), px(h as f32)));
+                        window.resize(zoom::unscaled_window_size(w, h));
                         if max && !window.is_maximized() {
                             window.zoom_window();
                         }
@@ -180,9 +191,14 @@ impl RootShell {
                         if window.is_maximized() {
                             window.zoom_window();
                         }
-                        window.resize(size(px(400.0), px(640.0)));
+                        window.resize(zoom::window_size(400.0, 640.0, window.display(cx).as_deref()));
                     }
                     cx.notify();
+                }
+                AppEvent::ZoomChanged => {
+                    if !this.store.read(cx).logged_in && !window.is_maximized() {
+                        window.resize(zoom::window_size(400.0, 640.0, window.display(cx).as_deref()));
+                    }
                 }
                 AppEvent::StateChanged
                 | AppEvent::ScrollChatBottom
@@ -194,6 +210,7 @@ impl RootShell {
                     cx.notify();
                 }
                 AppEvent::FocusMainWindow
+                | AppEvent::TrayUnavailable
                 | AppEvent::QuitApp
                 | AppEvent::SyncIncomingCallWindow(_)
                 | AppEvent::SyncActiveCallWindow(_)
@@ -207,17 +224,17 @@ impl RootShell {
             if !active {
                 this.cancel_droplet_drag(cx);
             } else if this.store.read(cx).logged_in {
+                if this.store.read(cx).app_lock.locked() {
+                    return;
+                }
                 chat_actions::mark_active_read_now(this.store.clone(), cx);
             }
         }));
 
         subs.push(cx.observe_window_bounds(window, |this, window, cx| {
-            let vp = window.viewport_size();
-            let w = f32::from(vp.width) as f64;
-            let h = f32::from(vp.height) as f64;
-            if this.store.read(cx).logged_in && w >= 700.0 && h >= 480.0 {
-                let max = window.is_maximized();
-                this.pending_geom = Some((w, h, max));
+            let geom = system::window_geometry(window);
+            if this.store.read(cx).logged_in && geom.0 >= 500.0 && geom.1 >= 560.0 {
+                this.pending_geom = Some(geom);
                 this.geom_save_seq = this.geom_save_seq.wrapping_add(1);
                 let seq = this.geom_save_seq;
                 cx.spawn(async move |weak, cx| {
@@ -234,9 +251,9 @@ impl RootShell {
                         })
                         .ok()
                         .flatten();
-                    if let Some((sw, sh, smax)) = to_save {
+                    if let Some(geom) = to_save {
                         let _ = crate::app::spawn_bg(async move {
-                            system::SystemManager::save_window_geometry(sw, sh, smax);
+                            system::SystemManager::save_window_geometry(geom);
                         })
                         .await;
                     }
@@ -289,7 +306,9 @@ impl RootShell {
             contact_manager,
             lightbox,
             modals,
-            login_proxy,
+            mobile_dock,
+            mobile_view: 0,
+            mobile_view_gen: 0,
             pending_geom: None,
             geom_save_seq: 0,
             last_title_unread: -1,
@@ -583,8 +602,24 @@ impl RootShell {
         .detach();
     }
 
-    /// Mở ngăn kéo Rail + Sidebar nổi khi đang thu gọn (màn hẹp hoặc desktop đã thu gọn).
+    /// Mobile (< 900px): quay về danh sách hội thoại (kích hoạt khi bấm giọt nước Back).
+    fn mobile_back_to_list(&mut self, cx: &mut Context<Self>) {
+        self.unread_peek_closing = false;
+        self.store.update(cx, |s, cx| {
+            s.active = None;
+            s.show_info = false;
+            s.chat_menu = false;
+            s.unread_peek_open = false;
+            cx.notify();
+        });
+    }
+
+    /// Mở ngăn kéo Rail + Sidebar nổi khi đang thu gọn (desktop đã thu gọn).
     fn open_floating_drawer(&mut self, cx: &mut Context<Self>) {
+        if self.store.read(cx).mobile_layout {
+            self.mobile_back_to_list(cx);
+            return;
+        }
         let (effective_collapsed, already_open) = {
             let s = self.store.read(cx);
             (
@@ -630,9 +665,12 @@ impl RootShell {
     }
 
     /// Kiểm tra xem sidebar đang mở popover/menu nổi nào cần giữ ngăn kéo hover không tự đóng.
+    /// Bao gồm cả search đang bật (bug UX: drawer hover tự đóng khi pointer rời bounds
+    /// trong lúc gõ/đọc kết quả → input bị tháo khỏi cây, mất focus).
     fn has_sidebar_blocking_popover(&self, cx: &App) -> bool {
         let s = self.store.read(cx);
         s.side_filter_open
+            || s.search_open
             || s.thread_menu.is_some()
             || s.side_ctx.is_some()
             || self.sidebar.read(cx).has_open_popover()
@@ -683,6 +721,11 @@ impl RootShell {
         } else {
             self.droplet_slime_skew = 0.0;
             self.droplet_slime_skew_vel = 0.0;
+            if self.store.read(cx).mobile_layout {
+                self.mobile_back_to_list(cx);
+                cx.notify();
+                return;
+            }
             let (is_narrow, was_collapsed, was_drawer) = {
                 let s = self.store.read(cx);
                 (
@@ -833,6 +876,10 @@ impl RootShell {
                 false
             });
             if !had_modal_or_popover {
+                if self.mobile_dock.update(cx, |d, cx| d.close_avatar_menu(cx)) {
+                    cx.stop_propagation();
+                    return;
+                }
                 let (drawer_open, peek_open) = {
                     let s = self.store.read(cx);
                     (s.collapsed_drawer_open, s.unread_peek_open)
@@ -863,12 +910,23 @@ impl RootShell {
         }
 
         if ctrl_or_cmd && !shift && key.eq_ignore_ascii_case("b") {
-            let (logged_in, compact, drawer_open) = {
+            let (logged_in, is_mobile, rail_tab, has_active, compact, drawer_open) = {
                 let s = self.store.read(cx);
-                (s.logged_in, s.compact_layout, s.collapsed_drawer_open)
+                (
+                    s.logged_in,
+                    s.mobile_layout,
+                    s.rail_tab,
+                    s.active.is_some(),
+                    s.compact_layout,
+                    s.collapsed_drawer_open,
+                )
             };
             if logged_in {
-                if compact {
+                if is_mobile {
+                    if rail_tab == 0 && has_active {
+                        self.mobile_back_to_list(cx);
+                    }
+                } else if compact {
                     if drawer_open {
                         self.begin_close_floating_drawer(cx);
                     } else {
@@ -976,6 +1034,92 @@ impl Focusable for RootShell {
     fn focus_handle(&self, _cx: &App) -> FocusHandle {
         self.focus_handle.clone()
     }
+}
+
+/// Thanh chuyển mục Danh bạ (Bạn bè / Nhóm / Lời mời / Tìm SĐT) cho chế độ một khung mobile.
+fn render_mobile_contacts_tabs(
+    store: &Entity<AppStore>,
+    pal: theme::Palette,
+    lang: crate::i18n::Lang,
+    cx: &mut App,
+) -> gpui::AnyElement {
+    let (tab, incoming_n) = {
+        let s = store.read(cx);
+        let inc = s.incoming_reqs.iter().filter(|r| r.incoming).count();
+        (s.contacts_tab, inc)
+    };
+    let req_label = if incoming_n > 0 {
+        format!("{} ({incoming_n})", crate::i18n::t(lang, "Lời mời", "Requests"))
+    } else {
+        crate::i18n::t(lang, "Lời mời", "Requests").to_string()
+    };
+    let items: [(usize, String); 4] = [
+        (0, crate::i18n::t(lang, "Bạn bè", "Friends").to_string()),
+        (1, crate::i18n::t(lang, "Nhóm", "Groups").to_string()),
+        (2, req_label),
+        (3, crate::i18n::t(lang, "Tìm SĐT", "Phone").to_string()),
+    ];
+    let mut row = div()
+        .id("mobile-contacts-tabs")
+        .w_full()
+        .flex_shrink_0()
+        .px(px(12.0))
+        .py(px(8.0))
+        .gap(px(6.0))
+        .flex()
+        .flex_row()
+        .items_center()
+        .bg(pal.bg2)
+        .border_b_1()
+        .border_color(pal.line_soft);
+    for (idx, label) in items {
+        let st = store.clone();
+        let active = tab == idx;
+        row = row.child(
+            div()
+                .id(("mobile-contacts-tab", idx))
+                .flex_1()
+                .py(px(6.0))
+                .px(px(6.0))
+                .rounded_full()
+                .border_1()
+                .border_color(if active {
+                    pal.accent_border
+                } else {
+                    gpui::transparent_black()
+                })
+                .bg(if active {
+                    pal.accent_soft
+                } else {
+                    gpui::transparent_black()
+                })
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(12.0))
+                .font_weight(if active {
+                    gpui::FontWeight::SEMIBOLD
+                } else {
+                    gpui::FontWeight::MEDIUM
+                })
+                .text_color(if active { pal.accent_fg } else { pal.text2 })
+                .cursor_pointer()
+                .hover(move |s| s.bg(if active { pal.accent_soft } else { pal.surface2 }))
+                .on_click(move |_, _, cx| {
+                    st.update(cx, |s, cx| {
+                        s.contacts_tab = idx;
+                        cx.notify();
+                    });
+                    if idx == 0 {
+                        crate::app::social_actions::load_contacts_now(st.clone(), cx);
+                    } else if idx == 2 {
+                        crate::app::social_actions::load_friend_requests_now(st.clone(), cx);
+                    }
+                })
+                .child(label),
+        );
+    }
+    row.into_any_element()
 }
 
 /// Thanh tiêu đề + vùng kéo đổi kích thước dự phòng (Client-Side Decorations)
@@ -1210,13 +1354,14 @@ fn append_csd_resize_handles(mut root: gpui::Stateful<gpui::Div>) -> gpui::State
 
 impl Render for RootShell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        zoom::sync_rem_size(window, cx);
         // Giải phóng ngay GPU Texture Atlas của các ảnh đã bị đuổi khỏi LRU hoặc sau khi đóng Lightbox.
         let _ = crate::app::media_cache::flush_dropped_images_in_window(window, cx);
 
         // Đồng bộ viewport + tiêu đề unread + theme gpui-component.
         let vp = window.viewport_size();
-        let vw = f32::from(vp.width) as f64;
-        let vh = f32::from(vp.height) as f64;
+        let vw = logical(vp.width) as f64;
+        let vh = logical(vp.height) as f64;
         let first_layout_frame = self.last_viewport.0 < 1.0;
         if (vw - self.last_viewport.0).abs() > 1.0 || (vh - self.last_viewport.1).abs() > 1.0 {
             self.last_viewport = (vw, vh);
@@ -1226,20 +1371,28 @@ impl Render for RootShell {
         }
 
         let is_compact = vw > 100.0 && vw < COMPACT_SIDEBAR_BP;
+        let is_mobile = vw > 100.0 && vw < MOBILE_BP;
         let info_overlay = vw > 100.0 && vw < OVERLAY_INFO_BP;
         if first_layout_frame && is_compact {
             self.dock_slide_progress = 0.0;
             self.dock_slide_target = 0.0;
         }
-        if is_compact != self.last_compact_layout {
+        if is_compact != self.last_compact_layout || self.store.read(cx).mobile_layout != is_mobile
+        {
             self.last_compact_layout = is_compact;
             self.store.update(cx, |s, _| {
                 s.compact_layout = is_compact;
+                s.mobile_layout = is_mobile;
                 s.compact_sidebar_open = false;
-                if !is_compact && !s.desktop_sidebar_collapsed {
+                if is_mobile || (!is_compact && !s.desktop_sidebar_collapsed) {
                     s.collapsed_drawer_open = false;
                 }
             });
+            if !is_mobile {
+                self.mobile_dock.update(cx, |d, cx| {
+                    d.close_avatar_menu(cx);
+                });
+            }
         }
 
         let (logged_in, me_name, theme_name, primary_color, rail_tab, has_active, show_info,
@@ -1331,6 +1484,14 @@ impl Render for RootShell {
             theme::sync_gpui_component_theme(&theme_name, Some(window), cx);
         }
 
+        if self.store.read(cx).app_lock.mode != crate::app::app_lock::Mode::Ready {
+            if self.last_window_title != "Zalux" {
+                self.last_window_title = "Zalux".to_string();
+                window.set_window_title("Zalux");
+            }
+            return app_lock::render(&self.store, &self.focus_handle, window, cx);
+        }
+
         let title = if logged_in && !me_name.is_empty() {
             format!("Zalux - {me_name}")
         } else {
@@ -1365,13 +1526,13 @@ impl Render for RootShell {
                         .w_full()
                         .child(login::render_login(&self.store, window, cx)),
                 )
-                .child(self.login_proxy.clone())
                 .when(!toast.is_empty(), |d| {
                     d.child(common::toast_banner(&toast, toast_error, pal))
                 });
             if needs_csd && !window.is_maximized() {
                 login_root = append_csd_resize_handles(login_root);
             }
+            login_root = app_lock::track(login_root, &self.store, cx);
             login_root.text_style().font_fallbacks = Some(emoji_fallbacks);
             return login_root.into_any_element();
         }
@@ -1438,7 +1599,7 @@ impl Render for RootShell {
                     this.finish_droplet_drag_or_click(cx);
                     return;
                 }
-                let y = f32::from(ev.position.y);
+                let y = logical(ev.position.y);
                 let dy = y - this.droplet_drag_start_y;
                 if dy.abs() >= 5.0 {
                     this.droplet_drag_moved = true;
@@ -1458,6 +1619,7 @@ impl Render for RootShell {
             .font_family(theme::current_ui_font_family())
             .bg(pal.bg)
             .text_color(pal.text);
+        root = app_lock::track(root, &self.store, cx);
         root.text_style().font_fallbacks = Some(emoji_fallbacks);
 
         if needs_csd {
@@ -1477,8 +1639,8 @@ impl Render for RootShell {
         let nav_panel_w = 64.0 + sb_w;
         let dock_p = self.dock_slide_progress.clamp(0.0, 1.0);
         let float_p = self.floating_slide_progress.clamp(0.0, 1.0);
-        let show_docked_nav = dock_p > 0.002;
-        let show_floating_nav = !show_docked_nav && float_p > 0.002;
+        let show_docked_nav = dock_p > 0.002 && !is_mobile;
+        let show_floating_nav = !show_docked_nav && float_p > 0.002 && !is_mobile;
         let nav_open_p = if show_docked_nav { dock_p } else { float_p };
         let nav_sliding = (show_docked_nav && dock_p < 0.998) || (show_floating_nav && float_p < 0.998);
         let nav_visually_open = (show_docked_nav && dock_p > 0.5) || (show_floating_nav && float_p > 0.5);
@@ -1636,10 +1798,131 @@ impl Render for RootShell {
             main_stage = main_stage.child(scrim).child(drawer);
         }
 
-        body = body.child(main_stage);
+        // Chế độ một khung mobile (< 900px): Danh sách <-> Hội thoại + viên nang điều hướng nổi.
+        let mobile_chat_open = is_mobile && rail_tab == 0 && has_active;
+        let mobile_show_stage = mobile_chat_open || (is_mobile && rail_tab == 1);
+        if is_mobile {
+            let view_code = if mobile_chat_open {
+                2
+            } else if rail_tab == 1 {
+                3
+            } else {
+                1
+            };
+            let prev_view = self.mobile_view;
+            if view_code != prev_view {
+                self.mobile_view = view_code;
+                self.mobile_view_gen = self.mobile_view_gen.wrapping_add(1);
+                if mobile_chat_open {
+                    self.mobile_dock.update(cx, |d, cx| d.reset_hidden_for_chat(cx));
+                } else if prev_view == 2 {
+                    // Vừa Back từ hội thoại về danh sách → cho dock trượt nổi từ dưới đáy lên.
+                    self.mobile_dock
+                        .update(cx, |d, cx| d.reveal_from_bottom(true, cx));
+                } else {
+                    self.mobile_dock
+                        .update(cx, |d, cx| d.reveal_from_bottom(false, cx));
+                }
+            }
+            let view_el: gpui::AnyElement = if mobile_show_stage {
+                if rail_tab == 1 {
+                    div()
+                        .size_full()
+                        .flex()
+                        .flex_col()
+                        .child(render_mobile_contacts_tabs(&self.store, pal, lang, cx))
+                        .child(div().flex_1().min_h(px(0.0)).w_full().child(main_stage))
+                        .into_any_element()
+                } else {
+                    main_stage.into_any_element()
+                }
+            } else {
+                self.sidebar.clone().into_any_element()
+            };
+            let dock_scroll = self.mobile_dock.clone();
+            let st_scroll = self.store.clone();
+            let sb_scroll = self.sidebar.clone();
+            let ct_scroll = self.contacts.clone();
+            let pane_wrap = div()
+                .relative()
+                .flex_1()
+                .min_w(px(0.0))
+                .h_full()
+                .overflow_hidden()
+                .bg(if mobile_chat_open {
+                    pal.chat_bg
+                } else {
+                    pal.bg2
+                })
+                .when(!mobile_chat_open, |d| {
+                    d.on_scroll(move |ev: &gpui::ScrollEvent, _, cx| {
+                        let (blocked, tab) = {
+                            let s = st_scroll.read(cx);
+                            (s.side_filter_open || s.has_blocking_modal(), s.rail_tab)
+                        };
+                        if blocked {
+                            return;
+                        }
+                        let can_hide = if tab == 1 {
+                            ct_scroll.read(cx).active_mobile_list_scrollable(cx)
+                        } else {
+                            sb_scroll.read(cx).active_mobile_list_scrollable(cx)
+                        };
+                        let dy = match ev.delta {
+                            gpui::ScrollDelta::Lines(p) => p.y * 28.0,
+                            gpui::ScrollDelta::Pixels(p) => logical(p.y),
+                        };
+                        dock_scroll
+                            .update(cx, |dock, cx| dock.handle_list_scroll(dy, can_hide, cx));
+                    })
+                })
+                .child(view_el);
+            let pane_el: gpui::AnyElement = if cx.reduce_motion() || self.mobile_view_gen <= 1 {
+                pane_wrap.into_any_element()
+            } else {
+                // Trượt mượt ở 100% độ sáng (không giảm opacity để hình nền chat không chớp sáng tối).
+                let enter_from = if mobile_chat_open { 24.0 } else { -14.0 };
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .h_full()
+                    .overflow_hidden()
+                    .bg(if mobile_chat_open {
+                        pal.bg2
+                    } else {
+                        pal.chat_bg
+                    })
+                    .child(
+                        pane_wrap
+                            .when(mobile_chat_open, |d| {
+                                d.shadow(vec![BoxShadow {
+                                    color: theme::hexa(
+                                        0x000000,
+                                        if pal.is_dark { 0.32 } else { 0.12 },
+                                    ),
+                                    offset: point(px(-8.0), px(0.0)),
+                                    blur_radius: px(20.0),
+                                    spread_radius: px(0.0),
+                                    inset: false,
+                                }])
+                            })
+                            .with_animation(
+                                ("mobile-view-slide", self.mobile_view_gen),
+                                Animation::new(Duration::from_millis(180))
+                                    .with_easing(ease_out_quint()),
+                                move |el, t| el.left(px(enter_from * (1.0 - t))),
+                            ),
+                    )
+                    .into_any_element()
+            };
+            body = body.child(pane_el);
+        } else {
+            body = body.child(main_stage);
+        }
 
-        // --- Lớp nổi thống nhất cho chế độ ẩn/mở Sidebar + Rail (áp dụng cả màn rộng lẫn màn hẹp #31) ---
-        {
+        // --- Lớp nổi thống nhất cho chế độ ẩn/mở Sidebar + Rail & Giọt nước Back trên mobile ---
+        if !is_mobile || mobile_chat_open {
             let geom = sidebar_edge::DropletGeom::from_settings(
                 drop_w,
                 drop_h,
@@ -1649,7 +1932,7 @@ impl Render for RootShell {
             let drop_center_y =
                 sidebar_edge::droplet_center_y(self.droplet_y_ratio, geom.height, stage_h_f32);
             let drop_left = nav_panel_w * nav_open_p;
-            let is_hover_mode = sidebar_reveal_mode == "hover";
+            let is_hover_mode = sidebar_reveal_mode == "hover" && !is_mobile;
             let use_primary_dye = drop_color_mode == "primary";
 
             // 1) Ngăn kéo Rail + Sidebar nổi trượt 120Hz liên tục (cả mở lẫn đóng ở màn hẹp & Hover mép)
@@ -1955,6 +2238,7 @@ impl Render for RootShell {
                 drop_left,
                 drop_center_y,
                 nav_visually_open,
+                is_mobile && mobile_chat_open,
                 sprouted,
                 total_visible_unread,
                 use_primary_dye,
@@ -1965,7 +2249,7 @@ impl Render for RootShell {
                 self.droplet_anim_gen,
                 pal,
                 move |ev, _, cx| {
-                    let y = f32::from(ev.position.y);
+                    let y = logical(ev.position.y);
                     view_down.update(cx, |this, cx| {
                         this.droplet_dragging = true;
                         this.droplet_drag_start_y = y;
@@ -2062,6 +2346,10 @@ impl Render for RootShell {
             body = body.child(droplet_el);
         }
 
+        if is_mobile && !mobile_chat_open {
+            body = body.child(self.mobile_dock.clone());
+        }
+
         root = root.child(body);
 
         // --- Tab nổi cuộc gọi đang diễn ra neo mép phải khung chat (hover bung chi tiết, kéo lên/xuống) ---
@@ -2085,7 +2373,7 @@ impl Render for RootShell {
                         return;
                     }
                     cx.stop_propagation();
-                    let y = f32::from(ev.position.y);
+                    let y = logical(ev.position.y);
                     let dy = y - this.droplet_drag_start_y;
                     if dy.abs() >= 5.0 {
                         this.droplet_drag_moved = true;
@@ -2108,11 +2396,15 @@ impl Render for RootShell {
         // --- Dropdown Phân loại nổi tầng RootShell (backdrop toàn cửa sổ chặn cả chuột trái/phải,
         // nằm DƯỚI mọi Context Menu và Modal toàn cục để không bao giờ đè lên Modal/Menu khác) ---
         {
-            let sidebar_visible = nav_visually_open;
+            let sidebar_visible = if is_mobile {
+                !mobile_chat_open && rail_tab == 0
+            } else {
+                nav_visually_open
+            };
             let top_px = (if needs_csd { 34.0 } else { 0.0 })
                 + (if has_call_bar { 42.0 } else { 0.0 })
                 + 90.0;
-            let left_px = 64.0 + 10.0;
+            let left_px = if is_mobile { 10.0 } else { 64.0 + 10.0 };
             if sidebar_visible {
                 if let Some(ov) = sidebar::render_side_filter_overlay(
                     &self.store,
@@ -2216,6 +2508,17 @@ impl Render for RootShell {
         // đồng thời vẫn cho phép popup cảm xúc & chi tiết cảm xúc chung ở tầng 65 nổi phía trên) ---
         if lightbox_open {
             root = root.child(gpui::deferred(lightbox::render_lightbox(&self.lightbox)).with_priority(55));
+        }
+
+        if let Some(dialog) = wallpaper::render(&self.store, pal, lang, cx) {
+            let st = self.store.clone();
+            root = root.capture_key_down(move |event, _, cx| {
+                if event.keystroke.key == "escape" {
+                    crate::app::wallpaper::close(&st, cx);
+                }
+                cx.stop_propagation();
+            });
+            root = root.child(gpui::deferred(dialog).with_priority(60));
         }
 
         // --- Toast thông báo ---

@@ -67,7 +67,7 @@ fn shared_client() -> Result<&'static reqwest::Client> {
     static CLIENT: std::sync::OnceLock<std::result::Result<reqwest::Client, String>> =
         std::sync::OnceLock::new();
     let res = CLIENT.get_or_init(|| {
-        crate::proxy::client_builder()
+        reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(20))
             .pool_max_idle_per_host(6)
             .pool_idle_timeout(std::time::Duration::from_secs(45))
@@ -333,6 +333,23 @@ pub async fn pc_post(
     payload: &serde_json::Value,
     cookie: Option<&str>,
 ) -> Result<serde_json::Value> {
+    let req = pc_post_request(shared_client()?, ctx, secret_b64, host, path, payload, cookie)?;
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| ZaloApiError::Message(format!("pc post {path}: {e}")))?;
+    decode_pc_post(resp, path, secret_b64).await
+}
+
+fn pc_post_request(
+    client: &reqwest::Client,
+    ctx: &Context,
+    secret_b64: &str,
+    host: &str,
+    path: &str,
+    payload: &serde_json::Value,
+    cookie: Option<&str>,
+) -> Result<reqwest::RequestBuilder> {
     let body = encode_aes_secret(secret_b64, serde_json::to_string(payload)?.as_bytes())?;
     let form = format!(
         "params={}",
@@ -346,7 +363,7 @@ pub async fn pc_post(
         pairs.append_pair("zpw_type", &ctx.api_type.to_string());
         pairs.append_pair("nretry", "0");
     }
-    let mut req = shared_client()?
+    let mut req = client
         .post(url)
         .header("origin", "https://chat.zalo.me")
         .header("referer", "https://chat.zalo.me/")
@@ -356,10 +373,14 @@ pub async fn pc_post(
     if let Some(c) = cookie.filter(|c| !c.is_empty()) {
         req = req.header("cookie", c);
     }
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| ZaloApiError::Message(format!("pc post {path}: {e}")))?;
+    Ok(req)
+}
+
+async fn decode_pc_post(
+    resp: reqwest::Response,
+    path: &str,
+    secret_b64: &str,
+) -> Result<serde_json::Value> {
     let status = resp.status();
     let bytes = resp
         .bytes()
@@ -368,6 +389,9 @@ pub async fn pc_post(
     let v = decode_json_bytes(&format!("pc post {path}"), status, &bytes)?;
     pc_decode_envelope(secret_b64, &v)
 }
+
+mod text_send;
+pub use text_send::post_text;
 
 fn urlencoding(s: &str) -> String {
     let mut o = String::new();

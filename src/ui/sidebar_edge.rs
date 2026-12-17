@@ -11,11 +11,12 @@
 
 use std::time::{Duration, Instant};
 
+use crate::ui::zoom::px;
 use gpui::{
     Animation, AnimationExt as _, AnyElement, App, BoxShadow, ElementId, Entity, FontWeight,
     InteractiveElement, IntoElement, MouseButton, MouseDownEvent, MouseUpEvent, ParentElement, Path, PathBuilder,
     Pixels, Point, SharedString, StatefulInteractiveElement as _, Styled, Window, canvas, div,
-    ease_out_quint, linear_color_stop, linear_gradient, point, px,
+    ease_out_quint, linear_color_stop, linear_gradient, point,
 };
 
 use crate::api;
@@ -666,7 +667,13 @@ fn build_droplet_canvas(
 ) -> AnyElement {
     let cw = geom.canvas_width();
     let ch = geom.canvas_height();
-    let sidebar_bg_rgb = if pal.is_dark { 0x0b0f17 } else { 0xffffff };
+    let sidebar_bg_rgb = if pal.is_oled {
+        0
+    } else if pal.is_dark {
+        0x0b0f17
+    } else {
+        0xffffff
+    };
     // Khi có tin chưa đọc: liquid dye sâu 2 lớp (nền đậm mượt từ tường + nhấn căng sáng mép bụng phải).
     let dye_left = if pal.is_dark {
         hexa(mix_rgb(sidebar_bg_rgb, drop_base_rgb, 0.28), 0.78)
@@ -868,7 +875,9 @@ pub fn render_droplet_preview_stage(
         .right(px(8.0))
         .p(px(2.0))
         .rounded(px(8.0))
-        .bg(if pal.is_dark {
+        .bg(if pal.is_oled {
+            pal.bg2
+        } else if pal.is_dark {
             hexa(0x0b0f17, 0.84)
         } else {
             hexa(0xffffff, 0.90)
@@ -1093,6 +1102,7 @@ pub fn render_slime_droplet(
     left_px: f32,
     center_y_px: f32,
     nav_open: bool,
+    mobile_back: bool,
     sprouted: bool,
     unread: u32,
     use_primary_dye: bool,
@@ -1148,7 +1158,7 @@ pub fn render_slime_droplet(
             .into_any_element()
     } else {
         icon(
-            if nav_open {
+            if nav_open || mobile_back {
                 IconKind::ChevronLeft
             } else {
                 IconKind::ChevronRight

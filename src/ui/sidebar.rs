@@ -18,15 +18,15 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
+use crate::ui::zoom::{logical, px};
 use gpui::{
     Animation, AnimationExt as _, AnyElement, App, AsyncApp, BoxShadow, Context, ElementId, Entity,
     Focusable, FontWeight, Hsla, ImageSource, MouseButton, ObjectFit, ScrollHandle, ScrollStrategy,
     SharedString, Subscription, UniformListScrollHandle, WeakEntity, Window, div, img,
-    point, px, relative, uniform_list,
+    point, relative, uniform_list,
 };
 use gpui_component::Sizable as _;
 use gpui_component::input::{Input, InputEvent, InputState};
-use gpui_component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_component::tooltip::Tooltip;
 
 use crate::api;
@@ -36,7 +36,7 @@ use crate::app::{
 use crate::i18n::{Lang, t};
 use crate::ui::common::{
     count_badge, fmt_rel_time, pill_badge, render_avatar, render_group_avatar,
-    render_inline_preview_text,
+    render_inline_preview_text, vertical_scrollbar, vertical_scrollbar_auto,
 };
 use crate::ui::icons::{IconKind, icon};
 use crate::ui::theme::{Palette, hex, hexa, palette};
@@ -172,11 +172,6 @@ pub fn thread_matches_search_query(th: &api::Thread, q_lower: &str, include_last
     false
 }
 
-/// Xếp hạng kết quả tìm kiếm hội thoại:
-/// - Ưu tiên người nhắn tin cá nhân (1-1) khớp TÊN lên đầu, sau đó nhóm/Cloud khớp tên, OA khớp tên,
-///   cuối cùng mới tới khớp nội dung tin cuối.
-/// - Trong cùng nhóm, ưu tiên người ĐÃ CÓ TIN NHẮN (`last_ts > 0`) trước người "Chưa có tin nhắn",
-///   khớp trọn từ (`quân` trước `quang`), và sắp xếp theo **nhắn tin gần đây nhất trước** (`last_ts` giảm dần).
 fn search_thread_rank(th: &api::Thread, q_lower: &str) -> (u8, u8, u8, std::cmp::Reverse<i64>) {
     let q_fold = fold_vi_search(q_lower);
     let name_fold = fold_vi_search(&th.name);
@@ -190,7 +185,7 @@ fn search_thread_rank(th: &api::Thread, q_lower: &str) -> (u8, u8, u8, std::cmp:
                 .any(|w| w == q_fold));
 
     let tier = if name_matches {
-        if is_personal {
+        if !th.oa && !th.cloud {
             0
         } else if !th.oa {
             1
@@ -558,6 +553,9 @@ pub struct SidebarView {
     search_input: Entity<InputState>,
     recalled_search_input: Entity<InputState>,
     thread_scroll: UniformListScrollHandle,
+    scroll_top_gen: u64,
+    search_scroll: ScrollHandle,
+    notif_scroll: ScrollHandle,
     trash_scroll: ScrollHandle,
     trash_sub_tab: usize,
     clear_trash_confirm: bool,
@@ -578,6 +576,8 @@ pub struct SidebarView {
     last_search_sync: String,
     last_recalled_search: String,
     last_search_open: bool,
+    last_drawer_open: bool,
+    last_drawer_open_set: bool,
     last_filter_key: (bool, bool, bool, bool, Option<i64>),
     last_lang: Lang,
     _subscriptions: Vec<Subscription>,
@@ -607,8 +607,7 @@ impl SidebarView {
         }));
         subscriptions.push(cx.subscribe(&store, |this, _store, ev: &AppEvent, cx| {
             if matches!(ev, AppEvent::ScrollSidebarTop) {
-                this.thread_scroll.scroll_to_item(0, ScrollStrategy::Top);
-                cx.notify();
+                this.smooth_scroll_threads_to_top(cx);
             }
         }));
         subscriptions.push(cx.subscribe_in(
@@ -646,6 +645,9 @@ impl SidebarView {
             search_input,
             recalled_search_input,
             thread_scroll: UniformListScrollHandle::new(),
+            scroll_top_gen: 0,
+            search_scroll: ScrollHandle::new(),
+            notif_scroll: ScrollHandle::new(),
             trash_scroll: ScrollHandle::new(),
             trash_sub_tab: 0,
             clear_trash_confirm: false,
@@ -666,10 +668,63 @@ impl SidebarView {
             last_search_sync: initial_search,
             last_recalled_search: String::new(),
             last_search_open: initial_search_open,
+            last_drawer_open: false,
+            last_drawer_open_set: false,
             last_filter_key: (false, false, false, false, None),
             last_lang: lang,
             _subscriptions: subscriptions,
         }
+    }
+
+    /// Cuộn mượt danh sách hội thoại về đầu (ease-out bậc 3 ~220ms ở 120Hz),
+    /// tự dừng ngay nếu người dùng cuộn tay hoặc bấm lại giữa chừng.
+    fn smooth_scroll_threads_to_top(&mut self, cx: &mut Context<Self>) {
+        self.scroll_top_gen = self.scroll_top_gen.wrapping_add(1);
+        let gen = self.scroll_top_gen;
+        let start_y = logical(self.thread_scroll.0.borrow().base_handle.offset().y);
+        if start_y >= -0.5 {
+            self.thread_scroll.scroll_to_item(0, ScrollStrategy::Top);
+            cx.notify();
+            return;
+        }
+        let started = Instant::now();
+        let duration_ms = 220.0_f32;
+        cx.spawn(async move |weak, cx: &mut AsyncApp| {
+            let mut expected_y = start_y;
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(8))
+                    .await;
+                let elapsed_ms = started.elapsed().as_secs_f32() * 1000.0;
+                let t = (elapsed_ms / duration_ms).clamp(0.0, 1.0);
+                let ease = 1.0 - (1.0 - t).powi(3);
+                let next_y = if t >= 1.0 { 0.0 } else { start_y * (1.0 - ease) };
+                let keep_going = weak
+                    .update(cx, |this, cx| {
+                        if this.scroll_top_gen != gen {
+                            return false;
+                        }
+                        let cur_y =
+                            logical(this.thread_scroll.0.borrow().base_handle.offset().y);
+                        if (cur_y - expected_y).abs() > 4.0 {
+                            return false;
+                        }
+                        this.thread_scroll
+                            .0
+                            .borrow_mut()
+                            .base_handle
+                            .set_offset(point(px(0.0), px(next_y)));
+                        expected_y = next_y;
+                        cx.notify();
+                        t < 1.0
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     fn on_search_input_event(
@@ -1838,7 +1893,30 @@ impl SidebarView {
 
         // --- Thân danh sách: Search Mode HOẶC danh sách hội thoại ảo hoá ---
         let body: AnyElement = if in_search_mode {
-            self.render_search_results(q, search_scope, &all_threads, &label_color_map, pal, lang, cx)
+            let results = self.render_search_results(
+                q,
+                search_scope,
+                &all_threads,
+                &label_color_map,
+                pal,
+                lang,
+                cx,
+            );
+            div()
+                .relative()
+                .flex_1()
+                .min_h(px(0.0))
+                .w_full()
+                .overflow_hidden()
+                .flex()
+                .flex_col()
+                .child(results)
+                .child(vertical_scrollbar_auto(
+                    "sidebar-search-scrollbar",
+                    &self.search_scroll,
+                    pal,
+                ))
+                .into_any_element()
         } else {
             let mut entries = build_sidebar_entries(
                 &visible_pool,
@@ -1906,7 +1984,9 @@ impl SidebarView {
                 };
                 list_col = list_col.child(empty_el);
             } else {
-                let item_count = entries.len();
+                let mobile_pad = self.store.read(cx).mobile_layout;
+                let real_count = entries.len();
+                let item_count = real_count + usize::from(mobile_pad);
                 let entries_rc = Rc::new(entries);
                 let labels_rc = Rc::new(label_color_map);
                 let store_for_list = self.store.clone();
@@ -1918,6 +1998,10 @@ impl SidebarView {
                     move |range, _window, cx| {
                         let mut out = Vec::with_capacity(range.len());
                         for idx in range {
+                            if idx >= real_count {
+                                out.push(div().w_full().h(px(THREAD_ROW_HEIGHT_PX)).into_any_element());
+                                continue;
+                            }
                             let Some(entry) = entries_rc.get(idx) else {
                                 continue;
                             };
@@ -1963,31 +2047,8 @@ impl SidebarView {
                 .w_full()
                 .h_full();
 
-                let thumb_bg = if pal.is_dark {
-                    hexa(0x94a3b8, 0.34)
-                } else {
-                    hexa(0x64748b, 0.30)
-                };
-                let thumb_hover = if pal.is_dark {
-                    hexa(0xcbd5e1, 0.56)
-                } else {
-                    hexa(0x475569, 0.52)
-                };
-                let thumb_active = if pal.is_dark {
-                    hexa(0xe2e8f0, 0.72)
-                } else {
-                    hexa(0x334155, 0.68)
-                };
-                let sidebar_scrollbar = Scrollbar::vertical(&self.thread_scroll)
-                    .id("sidebar-threads-scrollbar")
-                    .mode(ScrollbarMode::Always)
-                    .styles(move |styles| {
-                        styles
-                            .track(|s| s.bg(gpui::transparent_black()))
-                            .thumb(move |s| s.bg(thumb_bg))
-                            .thumb_hover(move |s| s.bg(thumb_hover))
-                            .thumb_active(move |s| s.bg(thumb_active))
-                    });
+                let sidebar_scrollbar =
+                    vertical_scrollbar("sidebar-threads-scrollbar", &self.thread_scroll, pal);
 
                 list_col = list_col.child(
                     div()
@@ -2070,9 +2131,10 @@ impl SidebarView {
             .min_h_0()
             .w_full()
             .overflow_y_scroll()
+            .track_scroll(&self.search_scroll)
             .flex()
             .flex_col()
-            .pb(px(14.0));
+            .pb(px(if self.store.read(cx).mobile_layout { 88.0 } else { 14.0 }));
 
         // --- Trường hợp 1: Chưa nhập từ khoá -> Lọc nhanh (Nhắc bạn / Biểu cảm) & Tìm gần đây ---
         if q.is_empty() {
@@ -3604,15 +3666,18 @@ impl SidebarView {
         }
         head = head.child(chip_bar);
 
+        let mobile_pb = if self.store.read(cx).mobile_layout { 88.0 } else { 8.0 };
         let mut list = div()
             .id("sidebar-notifs-scroll")
             .flex_1()
             .min_h_0()
             .w_full()
             .overflow_y_scroll()
+            .track_scroll(&self.notif_scroll)
             .flex()
             .flex_col()
             .p(px(8.0))
+            .pb(px(mobile_pb))
             .gap(px(6.0));
 
         if loading && rows.is_empty() {
@@ -3661,7 +3726,22 @@ impl SidebarView {
             .flex()
             .flex_col()
             .child(head)
-            .child(list)
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .w_full()
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .child(list)
+                    .child(vertical_scrollbar(
+                        "sidebar-notifs-scrollbar",
+                        &self.notif_scroll,
+                        pal,
+                    )),
+            )
             .into_any_element()
     }
 
@@ -4581,6 +4661,7 @@ impl SidebarView {
 
         let scroll_handle_chk = self.trash_scroll.clone();
         let st_lazy = self.store.clone();
+        let mobile_pb = if self.store.read(cx).mobile_layout { 88.0 } else { 8.0 };
         let mut list = div()
             .id("sidebar-trash-scroll")
             .flex_1()
@@ -4592,8 +4673,8 @@ impl SidebarView {
                 if cur_sub != 0 {
                     return;
                 }
-                let max_y = f32::from(scroll_handle_chk.max_offset().y);
-                let cur_y = (-f32::from(scroll_handle_chk.offset().y)).max(0.0);
+                let max_y = logical(scroll_handle_chk.max_offset().y);
+                let cur_y = (-logical(scroll_handle_chk.offset().y)).max(0.0);
                 if max_y > 0.0 && (max_y - cur_y) < 180.0 {
                     let should = {
                         let s = st_lazy.read(cx);
@@ -4607,6 +4688,7 @@ impl SidebarView {
             .flex()
             .flex_col()
             .p(px(8.0))
+            .pb(px(mobile_pb))
             .gap(px(6.0));
 
         let is_empty = if cur_sub == 0 {
@@ -5344,8 +5426,37 @@ impl SidebarView {
             .flex()
             .flex_col()
             .child(header)
-            .child(list)
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .w_full()
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .child(list)
+                    .child(vertical_scrollbar(
+                        "sidebar-trash-scrollbar",
+                        &self.trash_scroll,
+                        pal,
+                    )),
+            )
             .into_any_element()
+    }
+
+    /// Trả về `true` nếu danh sách đang hiển thị trên mobile thực sự có nội dung cuộn dọc (`max_offset > 1px`).
+    pub fn active_mobile_list_scrollable(&self, cx: &App) -> bool {
+        let s = self.store.read(cx);
+        let max_y = match s.rail_tab {
+            2 => logical(self.notif_scroll.max_offset().y),
+            4 => logical(self.trash_scroll.max_offset().y),
+            _ if s.search_open && !s.search.trim().is_empty() => {
+                logical(self.search_scroll.max_offset().y)
+            }
+            _ => logical(self.thread_scroll.0.borrow().base_handle.max_offset().y),
+        };
+        max_y > 1.0
     }
 
     /// Trả về `true` nếu sidebar đang mở popover cục bộ (xác nhận dọn thùng rác / xoá hẳn).
@@ -5371,7 +5482,7 @@ impl SidebarView {
 
 impl Render for SidebarView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (lang, pal, rail_tab, sync_prog, store_search, store_search_open, viewport, compact_layout) = {
+        let (lang, pal, rail_tab, sync_prog, store_search, store_search_open, viewport, compact_layout, store_drawer_open) = {
             let s = self.store.read(cx);
             (
                 s.lang(),
@@ -5382,6 +5493,7 @@ impl Render for SidebarView {
                 s.search_open,
                 s.viewport,
                 s.compact_layout,
+                s.collapsed_drawer_open,
             )
         };
 
@@ -5393,6 +5505,16 @@ impl Render for SidebarView {
         if store_search_open && !self.last_search_open {
             let fh = self.search_input.focus_handle(cx);
             window.focus(&fh, cx);
+        }
+        // Drawer hover đóng/mở lại tháo input khỏi cây element → mất focus; khi search
+        // vẫn bật thì refocus mỗi lần drawer vừa mở lại (transition false→true).
+        if store_search_open && store_drawer_open && !self.last_drawer_open && self.last_drawer_open_set {
+            let fh = self.search_input.focus_handle(cx);
+            window.focus(&fh, cx);
+        }
+        if self.last_drawer_open != store_drawer_open || !self.last_drawer_open_set {
+            self.last_drawer_open = store_drawer_open;
+            self.last_drawer_open_set = true;
         }
         self.last_search_open = store_search_open;
 
@@ -5418,8 +5540,9 @@ impl Render for SidebarView {
             _ => self.render_threads_pane(pal, lang, window, cx),
         };
 
-        let live_vw = f64::from(window.viewport_size().width);
+        let live_vw = logical(window.viewport_size().width) as f64;
         let effective_vw = if live_vw > 100.0 { live_vw } else { viewport.0 };
+        let is_mobile = effective_vw > 100.0 && effective_vw < crate::ui::MOBILE_BP;
         let sidebar_w = compute_sidebar_width(compact_layout, effective_vw);
 
         let mut root = div()
@@ -5428,11 +5551,12 @@ impl Render for SidebarView {
             .h_full()
             .flex_shrink_0()
             .bg(pal.bg2)
-            .border_r_1()
-            .border_color(if compact_layout {
-                pal.border_strong
-            } else {
-                pal.line_soft
+            .when(!is_mobile, |d| {
+                d.border_r_1().border_color(if compact_layout {
+                    pal.border_strong
+                } else {
+                    pal.line_soft
+                })
             })
             .flex()
             .flex_col()
@@ -5749,6 +5873,31 @@ fn render_thread_row(
     if thread.hidden {
         sub_row = sub_row.child(icon(IconKind::EyeOff, 12.0, pal.amber));
     }
+    let has_mention = has_unread && store.read(cx).thread_has_unread_mention(thread);
+    if has_mention {
+        let mention_tip = t(lang, "Bạn được nhắc tên", "You were mentioned");
+        sub_row = sub_row.child(
+            div()
+                .id(ElementId::Name(SharedString::from(format!(
+                    "{id_prefix}-mention-{}",
+                    thread.id
+                ))))
+                .min_w(px(18.0))
+                .h(px(18.0))
+                .px(px(4.0))
+                .rounded_full()
+                .bg(pal.accent)
+                .flex()
+                .items_center()
+                .justify_center()
+                .flex_shrink_0()
+                .text_size(px(10.5))
+                .font_weight(FontWeight::BOLD)
+                .text_color(hex(0xffffff))
+                .tooltip(move |window, cx| Tooltip::new(mention_tip).build(window, cx))
+                .child("@"),
+        );
+    }
     if has_unread {
         let unread_label = format_unread_pill(thread.unread);
         let (bg, fg) = if thread.muted {
@@ -5864,8 +6013,8 @@ fn render_thread_row(
                 })
                 .on_mouse_down(MouseButton::Right, move |ev, _, cx| {
                     cx.stop_propagation();
-                    let x = f64::from(ev.position.x);
-                    let y = f64::from(ev.position.y);
+                    let x = logical(ev.position.x) as f64;
+                    let y = logical(ev.position.y) as f64;
                     st_right.update(cx, |s, cx| {
                         s.thread_mute_sub = false;
                         s.thread_menu = Some((tid_right.clone(), x, y));
@@ -6337,7 +6486,9 @@ fn render_icon_empty_state(
 
 /// Tính bề rộng cột Sidebar nhất quán giữa `SidebarView` và overlay bộ lọc trên `RootShell`.
 pub(crate) fn compute_sidebar_width(compact_layout: bool, effective_vw: f64) -> f32 {
-    if compact_layout {
+    if effective_vw > 100.0 && effective_vw < crate::ui::MOBILE_BP {
+        effective_vw as f32
+    } else if compact_layout {
         (effective_vw as f32 - 64.0 - 44.0).clamp(SIDEBAR_COMPACT_WIDTH_PX, 324.0)
     } else if effective_vw < 1060.0 {
         286.0
@@ -7110,7 +7261,7 @@ mod tests {
     }
 
     #[test]
-    fn search_ranking_prioritizes_personal_name_matches_over_groups_and_last_msg() {
+    fn search_ranking_orders_personal_and_group_name_matches_by_recent_activity() {
         let group_new = api::Thread {
             id: "g1".into(),
             name: "Cộng Đồng MMO Việt Nam".into(),
@@ -7143,7 +7294,7 @@ mod tests {
         let mut list = vec![&group_last_only, &group_new, &oa_match, &person_old];
         list.sort_by_key(|th| search_thread_rank(th, "nam"));
         let ids: Vec<&str> = list.iter().map(|t| t.id.as_str()).collect();
-        assert_eq!(ids, vec!["u1", "g1", "oa1", "g2"]);
+        assert_eq!(ids, vec!["g1", "u1", "oa1", "g2"]);
 
         // Cùng khớp cá nhân: người nhắn gần đây nhất đứng trước người chưa có tin nhắn (`last_ts == 0`),
         // và khớp trọn từ (`quân`) đứng trước khớp một phần (`quang`).

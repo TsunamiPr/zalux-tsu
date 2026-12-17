@@ -16,11 +16,12 @@ use std::cell::{Cell, RefCell};
 use std::time::Duration;
 
 use gpui::prelude::*;
+use crate::ui::zoom::px;
 use gpui::{
     Animation, AnimationExt as _, App, AsyncApp, BoxShadow, Context, ElementId, Entity,
     FontWeight, MouseButton, SharedString, Subscription, Window, WindowBackgroundAppearance,
     WindowBounds, WindowDecorations, WindowHandle, WindowKind, WindowOptions, div,
-    linear_color_stop, linear_gradient, point, px, size,
+    linear_color_stop, linear_gradient, point, size,
 };
 
 use crate::app::{AppStore, IncomingPopupState, call_actions};
@@ -93,15 +94,27 @@ pub struct IncomingCallWindowView {
     hover_qr: bool,
     qr_leave_gen: u64,
     _store_sub: Subscription,
+    _zoom_sub: Subscription,
 }
 
 impl IncomingCallWindowView {
     pub fn new(
         store: Entity<AppStore>,
         popup: IncomingPopupState,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let store_sub = cx.observe(&store, |_, _, cx| cx.notify());
+        let zoom_sub = cx.subscribe_in(&store, window, |this, store, event, window, cx| {
+            if matches!(event, crate::app::AppEvent::ZoomChanged) {
+                let height = if this.show_quick_replies {
+                    CARD_H + QR_GAP + qr_popover_height(this.current_reply_count(cx))
+                } else {
+                    incoming_window_height(store, &this.popup, cx)
+                };
+                window.resize(size(px(POPUP_W), px(height)));
+            }
+        });
         Self {
             store,
             popup,
@@ -112,6 +125,7 @@ impl IncomingCallWindowView {
             hover_qr: false,
             qr_leave_gen: 0,
             _store_sub: store_sub,
+            _zoom_sub: zoom_sub,
         }
     }
 
@@ -224,6 +238,7 @@ impl IncomingCallWindowView {
 
 impl Render for IncomingCallWindowView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        super::zoom::sync_rem_size(window, cx);
         let (lang, theme, cfg_qr_enabled, cfg_replies) = {
             let s = self.store.read(cx);
             (
@@ -880,7 +895,7 @@ pub fn sync_incoming_window(
             true
         });
 
-        cx.new(|cx| IncomingCallWindowView::new(store_open, initial_popup, cx))
+        cx.new(|cx| IncomingCallWindowView::new(store_open, initial_popup, window, cx))
     });
 
     cx.spawn(async move |cx: &mut AsyncApp| {

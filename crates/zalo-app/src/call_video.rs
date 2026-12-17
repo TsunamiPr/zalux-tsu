@@ -1067,8 +1067,31 @@ pub(crate) fn annexb_has_decodable_keyframe(annexb: &[u8], hevc: bool) -> bool {
     has_key && has_vps && has_sps && has_pps
 }
 
+/// Rút các parameter-set NAL (`SPS+PPS` cho H.264 hoặc `VPS+SPS+PPS` cho HEVC) từ một Access Unit
+/// Annex-B để bơm lại khi cần khởi động lại `ffmpeg` decoder mà chưa gặp keyframe mới (#109).
+pub(crate) fn extract_annexb_param_sets(annexb: &[u8], hevc: bool) -> Vec<u8> {
+    let mut out = Vec::new();
+    for nal in split_annexb_nals(annexb) {
+        let body = strip_prefix(&nal);
+        let Some(&hdr) = body.first() else {
+            continue;
+        };
+        let is_param = if hevc {
+            matches!((hdr >> 1) & 0x3f, 32..=34)
+        } else {
+            matches!(hdr & 0x1f, 7 | 8)
+        };
+        if is_param {
+            out.extend_from_slice(&nal);
+        }
+    }
+    out
+}
+
 /// Tham số `ffmpeg` giải mã luồng Annex-B (`h264` hoặc `hevc`) ra luồng JPEG nối tiếp độ trễ thấp,
 /// tương thích cả FFmpeg 6, 7, 8, 9 trên Windows/macOS/Linux.
+/// Dùng `setpts=N` + `-fps_mode vfr` thay vì `-fps_mode passthrough` vì luồng Annex-B thô không có
+/// timestamp container — FFmpeg 7/8 sẽ báo `[mjpeg] Invalid pts (0) <= last (0)` và thoát sau khung 1 (#109).
 pub(crate) fn ffmpeg_mjpeg_decode_args(hevc: bool, max_dim: u32) -> Vec<String> {
     let codec_fmt = if hevc { "hevc" } else { "h264" };
     let mut args: Vec<String> = vec![
@@ -1088,16 +1111,16 @@ pub(crate) fn ffmpeg_mjpeg_decode_args(hevc: bool, max_dim: u32) -> Vec<String> 
         "-i".into(),
         "-".into(),
         "-fps_mode".into(),
-        "passthrough".into(),
+        "vfr".into(),
     ];
     if max_dim > 0 {
         args.push("-vf".into());
         args.push(format!(
-            "scale='min({max_dim},iw)':'min({max_dim},ih)':force_original_aspect_ratio=decrease,format=yuvj420p"
+            "setpts=N,scale='min({max_dim},iw)':'min({max_dim},ih)':force_original_aspect_ratio=decrease,format=yuvj420p"
         ));
     } else {
-        args.push("-pix_fmt".into());
-        args.push("yuvj420p".into());
+        args.push("-vf".into());
+        args.push("setpts=N,format=yuvj420p".into());
     }
     args.extend([
         "-strict".into(),
@@ -1303,20 +1326,27 @@ fn start_ffmpeg_mjpeg_pipe(
         let mut active: Option<(bool, std::process::ChildStdin, Arc<AtomicBool>)> = None;
         let mut skipped_pre_key: u32 = 0;
         let mut last_spawn_fail: Option<Instant> = None;
+        let mut last_param_sets: Option<(bool, Vec<u8>)> = None;
         while !stop.load(Ordering::Relaxed) {
             let (data, hevc) = match rx.recv_timeout(Duration::from_millis(200)) {
                 Ok(item) => item,
                 Err(RecvTimeoutError::Timeout) => continue,
                 Err(RecvTimeoutError::Disconnected) => break,
             };
+            let frame_params = extract_annexb_param_sets(&data, hevc);
+            if !frame_params.is_empty() {
+                last_param_sets = Some((hevc, frame_params.clone()));
+            }
             let need_spawn = match active.as_ref() {
                 Some((cur_hevc, _, _)) => *cur_hevc != hevc,
                 None => true,
             };
+            let mut prepend_params = false;
             if need_spawn {
                 // Chờ đúng keyframe (SPS+PPS+IDR hoặc VPS+SPS+PPS+IRAP) trước khi khởi động `ffmpeg`
                 // để tránh bơm P-frame rác làm `ffmpeg -probesize 4096` lỗi hoặc kẹt đầu luồng.
-                // Nếu quá 30 khung vẫn không thấy keyframe (vd nguồn intra-refresh), vẫn thử mở.
+                // Nếu quá 30 khung vẫn không thấy keyframe (vd nguồn intra-refresh), vẫn thử mở
+                // và bơm lại SPS/PPS đã lưu để tránh lỗi `non-existing PPS 0 referenced` (#109).
                 if !annexb_has_decodable_keyframe(&data, hevc) && skipped_pre_key < 30 {
                     skipped_pre_key += 1;
                     continue;
@@ -1339,6 +1369,7 @@ fn start_ffmpeg_mjpeg_pipe(
                 ) {
                     skipped_pre_key = 0;
                     last_spawn_fail = None;
+                    prepend_params = frame_params.is_empty();
                     active = Some((hevc, stdin, wstop));
                 } else {
                     // Không thoát vĩnh viễn luồng decode — giãn 3s để thử hồi phục nếu có keyframe mới.
@@ -1347,7 +1378,15 @@ fn start_ffmpeg_mjpeg_pipe(
                 }
             }
             if let Some((_, stdin, wstop)) = active.as_mut() {
-                if stdin.write_all(&data).is_err() || stdin.flush().is_err() {
+                let mut write_ok = true;
+                if prepend_params {
+                    if let Some((ps_hevc, ps_bytes)) = last_param_sets.as_ref() {
+                        if *ps_hevc == hevc && !ps_bytes.is_empty() {
+                            write_ok = stdin.write_all(ps_bytes).is_ok();
+                        }
+                    }
+                }
+                if !write_ok || stdin.write_all(&data).is_err() || stdin.flush().is_err() {
                     crate::call_engine::log_call(
                         &core,
                         format!(
@@ -2029,14 +2068,40 @@ mod tests {
         let h264 = ffmpeg_mjpeg_decode_args(false, 1280);
         assert!(h264.windows(2).any(|w| w == ["-f", "h264"]));
         assert!(h264.windows(2).any(|w| w == ["-strict", "-1"]));
-        assert!(h264.windows(2).any(|w| w == ["-fps_mode", "passthrough"]));
+        assert!(h264.windows(2).any(|w| w == ["-fps_mode", "vfr"]));
         assert!(h264.windows(2).any(|w| w == ["-flush_packets", "1"]));
-        assert!(h264.iter().any(|a| a.contains("yuvj420p")));
+        assert!(h264.iter().any(|a| a.contains("setpts=N") && a.contains("yuvj420p")));
         assert!(!h264.iter().any(|a| a == "nobuffer"));
+
+        let h264_unscaled = ffmpeg_mjpeg_decode_args(false, 0);
+        assert!(h264_unscaled.iter().any(|a| a == "setpts=N,format=yuvj420p"));
 
         let hevc = ffmpeg_mjpeg_decode_args(true, 960);
         assert!(hevc.windows(2).any(|w| w == ["-f", "hevc"]));
-        assert!(hevc.iter().any(|a| a.contains("min(960,iw)")));
+        assert!(hevc.iter().any(|a| a.contains("setpts=N") && a.contains("min(960,iw)")));
+    }
+
+    #[test]
+    fn extract_annexb_param_sets_keeps_only_sps_pps_and_hevc_vps_sps_pps() {
+        let idr_full = [
+            0, 0, 0, 1, 0x67, 0x42, 0x00, 0x1e,
+            0, 0, 0, 1, 0x68, 0xce, 0x38, 0x80,
+            0, 0, 0, 1, 0x65, 0x88, 0x84, 0x00,
+        ];
+        let ps = extract_annexb_param_sets(&idr_full, false);
+        assert_eq!(ps, &idr_full[..16]);
+
+        let p_only = [0, 0, 0, 1, 0x41, 0x9a, 0x01];
+        assert!(extract_annexb_param_sets(&p_only, false).is_empty());
+
+        let hevc_key = [
+            0, 0, 0, 1, 32 << 1, 0x01, 0x00,
+            0, 0, 0, 1, 33 << 1, 0x01, 0x00,
+            0, 0, 0, 1, 34 << 1, 0x01, 0x00,
+            0, 0, 0, 1, 19 << 1, 0x01, 0x00,
+        ];
+        let hps = extract_annexb_param_sets(&hevc_key, true);
+        assert_eq!(hps, &hevc_key[..21]);
     }
 
     #[test]

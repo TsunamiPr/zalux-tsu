@@ -11,14 +11,16 @@
 //! - Menu hội thoại (`ChatMenu`): Ghim/Bỏ ghim, Tắt/Bật thông báo, Ẩn/Bỏ ẩn hội thoại,
 //!   Tạo bình chọn (nhóm), Tìm kiếm, Thông tin hội thoại, Làm mới tin nhắn.
 
+use std::cell::Cell;
 use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::prelude::*;
+use crate::ui::zoom::{logical, px};
 use gpui::{
     AnimationExt as _, AnyElement, App, Context, ElementId, Entity, ExternalPaths, Focusable,
     FollowMode, FontWeight, ImageSource, ListAlignment, ListOffset, ListScrollEvent, ListState,
-    MouseButton, ObjectFit, Render, SharedString, Subscription, Window, div, img, list, px,
+    MouseButton, ObjectFit, Render, SharedString, Subscription, Window, canvas, div, img, list,
 };
 use gpui_component::Sizable;
 use gpui_component::input::{Input, InputEvent, InputState};
@@ -89,8 +91,13 @@ pub struct ChatPaneView {
     cached_entries: Rc<Vec<ChatListEntry>>,
     /// Đánh dấu người dùng đang cuộn lên trên (dùng hiển thị FAB "Xuống cuối").
     is_scrolled_up: bool,
+    /// Khoảng mục đang hiển thị gần nhất để xoá hover tin nhắn ngay khi kéo thanh cuộn / dịch chuyển danh sách.
+    last_scroll_sig: Option<(usize, usize, bool)>,
     /// Mốc `store.scroll_seq` đã áp dụng xuống cuối sau khi `list_state` splice xong.
     last_scroll_seq: u64,
+    /// Chiều cao thực tế của thanh đáy (Composer / Multi-select bar) đo được ở frame gần nhất
+    /// để `stream_stage` trượt chìm mượt vào sau chatbox và `BottomPad` / FAB / Picker tự căn theo.
+    composer_height: Rc<Cell<f32>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -115,6 +122,11 @@ impl ChatPaneView {
             let should_load_older = !near_bottom && ev.visible_range.start <= 2 && ev.count >= 10;
 
             let _ = weak_self.update(cx, |this, cx| {
+                let sig = (ev.visible_range.start, ev.visible_range.end, ev.is_scrolled);
+                if this.last_scroll_sig != Some(sig) {
+                    this.last_scroll_sig = Some(sig);
+                    crate::ui::bubbles::clear_msg_hover(&st_scroll, cx);
+                }
                 if this.is_scrolled_up != !near_bottom {
                     this.is_scrolled_up = !near_bottom;
                     cx.notify();
@@ -249,6 +261,7 @@ impl ChatPaneView {
                 }
                 cx.notify();
             }
+            AppEvent::ZoomChanged => this.list_state.remeasure(),
             AppEvent::StateChanged => {
                 cx.notify();
             }
@@ -289,7 +302,9 @@ impl ChatPaneView {
             ),
             cached_entries: Rc::new(Vec::new()),
             is_scrolled_up: false,
+            last_scroll_sig: None,
             last_scroll_seq: 0,
+            composer_height: Rc::new(Cell::new(102.0)),
             _subscriptions: subscriptions,
         }
     }
@@ -649,15 +664,21 @@ impl ChatPaneView {
         self.prev_has_greeting = has_greeting_now;
         self.prev_first_msg_id = first_msg_id;
 
+        // Chiều cao thanh đáy hiện tại để `BottomPad`, thanh cuộn và overlay nằm đúng phía trên chatbox.
+        let bottom_clip_inset = if select_mode { 0.0_f32 } else { 28.0_f32 };
+        let composer_h = self.composer_height.get().max(48.0);
+        let overlay_bottom_offset = (composer_h - bottom_clip_inset).max(0.0);
+
         let entries_rc = self.cached_entries.clone();
         let store_item = self.store.clone();
+        let bottom_pad_h = overlay_bottom_offset + 12.0;
         let msg_list = list(self.list_state.clone(), move |ix, window, cx| {
             let Some(entry) = entries_rc.get(ix) else {
                 return div().into_any_element();
             };
             match entry {
                 ChatListEntry::TopPad => div().w_full().h(px(12.0)).into_any_element(),
-                ChatListEntry::BottomPad => div().w_full().h(px(14.0)).into_any_element(),
+                ChatListEntry::BottomPad => div().w_full().h(px(bottom_pad_h)).into_any_element(),
                 ChatListEntry::LoadOlder => {
                     let st_older = store_item.clone();
                     let older_label = if load_older_busy {
@@ -814,15 +835,28 @@ impl ChatPaneView {
                     .thumb_active(move |s| s.bg(thumb_active))
             });
 
+        let st_wheel = self.store.clone();
         let mut stream_stage = div()
-            .relative()
-            .flex_1()
-            .min_h(px(0.0))
-            .w_full()
-            .bg(pal.chat_bg)
+            .id("chat-stream-stage")
+            .absolute()
+            .top_0()
+            .left_0()
+            .right_0()
+            .bottom(px(bottom_clip_inset))
             .overflow_hidden()
+            .on_scroll(move |_, _, cx| {
+                crate::ui::bubbles::clear_msg_hover(&st_wheel, cx);
+            })
             .child(msg_list)
-            .child(chat_scrollbar);
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .right_0()
+                    .bottom(px(overlay_bottom_offset + 4.0))
+                    .w(px(12.0))
+                    .child(chat_scrollbar),
+            );
 
         // Dropdown tin ghim mở rộng nổi phủ trên khung chat (không đẩy danh sách tin nhắn xuống).
         if let Some(drop_el) = pinned_dropdown {
@@ -836,7 +870,7 @@ impl ChatPaneView {
                     .id("chat-to-bottom-fab")
                     .absolute()
                     .right(px(16.0))
-                    .bottom(px(14.0))
+                    .bottom(px(overlay_bottom_offset + 12.0))
                     .h(px(36.0))
                     .px(px(11.0))
                     .rounded_full()
@@ -942,7 +976,7 @@ impl ChatPaneView {
                         .id("chat-typing-floating")
                         .absolute()
                         .left(px(16.0))
-                        .bottom(px(8.0))
+                        .bottom(px(overlay_bottom_offset + 8.0))
                         .flex()
                         .items_center()
                         .gap(px(8.0))
@@ -993,7 +1027,7 @@ impl ChatPaneView {
                 gpui::deferred(
                     div()
                         .absolute()
-                        .bottom(px(8.0))
+                        .bottom(px(overlay_bottom_offset + 8.0))
                         .left(px(12.0))
                         .occlude()
                         .on_scroll(|_, _, cx| cx.stop_propagation())
@@ -1004,12 +1038,77 @@ impl ChatPaneView {
             );
         }
 
-        // 6. Thanh đáy: Multi-select bar hoặc Composer
+        // 6. Thanh đáy: Multi-select bar hoặc Composer nổi đè đáy `chat_canvas`
         let bottom_bar: AnyElement = if select_mode {
             self.render_multi_select_bar(lang, pal, cx)
         } else {
             composer
         };
+
+        let composer_h_cell = self.composer_height.clone();
+        let weak_measure = cx.entity().downgrade();
+        let bottom_overlay = div()
+            .absolute()
+            .left_0()
+            .right_0()
+            .bottom_0()
+            .child(
+                div()
+                    .relative()
+                    .w_full()
+                    .child(bottom_bar)
+                    .child(
+                        canvas(
+                            |_, _, _| (),
+                            move |bounds, _, _window, cx| {
+                                // Ghi nhận mép trên của khung chatbox để ẩn `rx-defer` khi bong bóng trôi vào sau chatbox.
+                                crate::ui::bubbles::set_chat_composer_top_y(logical(bounds.top()));
+                                let h = logical(bounds.size.height);
+                                if h > 20.0 && (h - composer_h_cell.get()).abs() > 1.5 {
+                                    composer_h_cell.set(h);
+                                    let weak = weak_measure.clone();
+                                    cx.defer(move |cx| {
+                                        let _ = weak.update(cx, |this, cx| {
+                                            let n = this.cached_entries.len();
+                                            if n > 0 {
+                                                let was_tail = this.list_state.is_following_tail();
+                                                this.list_state.remeasure_items((n - 1)..n);
+                                                if was_tail {
+                                                    this.list_state.set_follow_mode(FollowMode::Tail);
+                                                    this.list_state.scroll_to_end();
+                                                }
+                                            }
+                                            cx.notify();
+                                        });
+                                    });
+                                }
+                            },
+                        )
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size_full(),
+                    ),
+            );
+
+        // Khung nền chung bọc cả danh sách tin nhắn (cắt gọn ở giữa chatbox) và Composer nổi phía trên
+        // để hình nền tràn liền mạch xuống tận đáy và tin nhắn khi cuộn trôi chìm mượt vào sau chatbox.
+        let chat_canvas = div()
+            .relative()
+            .flex_1()
+            .min_h(px(0.0))
+            .w_full()
+            .bg(pal.chat_bg)
+            .overflow_hidden()
+            .children(
+                self.store
+                    .read(cx)
+                    .wallpaper
+                    .current(&tid)
+                    .map(super::wallpaper::background),
+            )
+            .child(stream_stage)
+            .child(bottom_overlay);
 
         // 7. Root ChatPane + kéo-thả tệp/ảnh trên toàn khung hội thoại (#29) + Dropdown ChatMenu
         let store_drop = self.store.clone();
@@ -1039,8 +1138,7 @@ impl ChatPaneView {
             .child(header)
             .when_some(search_bar, |el, bar| el.child(bar))
             .when_some(pinned_bar, |el, bar| el.child(bar))
-            .child(stream_stage)
-            .child(bottom_bar);
+            .child(chat_canvas);
 
         if chat_menu_open {
             root = root.child(self.render_chat_menu(active_thread.as_ref(), lang, pal));
@@ -1738,8 +1836,8 @@ impl ChatPaneView {
             })
             .on_mouse_down(MouseButton::Right, move |ev, _, cx| {
                 cx.stop_propagation();
-                let x = f32::from(ev.position.x) as f64;
-                let y = f32::from(ev.position.y) as f64;
+                let x = logical(ev.position.x) as f64;
+                let y = logical(ev.position.y) as f64;
                 st_ctx.update(cx, |s, cx| {
                     s.close_popovers();
                     s.side_ctx = Some(SideCtxMenu {
@@ -2316,6 +2414,17 @@ impl ChatPaneView {
                         cx.notify();
                     });
                     social_actions::conv_now(st_mute.clone(), "mute", !muted, cx);
+                }),
+            ));
+
+            let st_wallpaper = self.store.clone();
+            let tid_wallpaper = tid.clone();
+            menu = menu.child(menu_row(
+                "cmenu-wallpaper",
+                IconKind::Image,
+                t(lang, "Hình nền trò chuyện", "Chat wallpaper"),
+                Box::new(move |cx| {
+                    crate::app::wallpaper::open(&st_wallpaper, Some(tid_wallpaper.clone()), cx);
                 }),
             ));
 

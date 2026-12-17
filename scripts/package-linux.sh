@@ -33,6 +33,7 @@ build_deb() {
     install -Dm755 "$BIN" "$stage/usr/bin/zalux-r"
     install -Dm644 packaging/linux/zalux-r.desktop "$stage/usr/share/applications/zalux-r.desktop"
     install -Dm644 packaging/linux/io.zalux.ZaluxR.metainfo.xml "$stage/usr/share/metainfo/io.zalux.ZaluxR.metainfo.xml"
+    install -Dm644 packaging/linux/io.zalux.ZaluxR.policy "$stage/usr/share/polkit-1/actions/io.zalux.ZaluxR.policy"
     install -Dm644 assets/zalux.png "$stage/usr/share/icons/hicolor/256x256/apps/zalux-r.png"
     cat > "$stage/DEBIAN/control" <<EOF
 Package: zalux-r
@@ -77,12 +78,14 @@ Zalux Rush is a native GPU-accelerated Rust desktop client for Zalo built with G
 install -Dm755 "$BIN" %{buildroot}/usr/bin/zalux-r
 install -Dm644 "$ROOT_DIR/packaging/linux/zalux-r.desktop" %{buildroot}/usr/share/applications/zalux-r.desktop
 install -Dm644 "$ROOT_DIR/packaging/linux/io.zalux.ZaluxR.metainfo.xml" %{buildroot}/usr/share/metainfo/io.zalux.ZaluxR.metainfo.xml
+install -Dm644 "$ROOT_DIR/packaging/linux/io.zalux.ZaluxR.policy" %{buildroot}/usr/share/polkit-1/actions/io.zalux.ZaluxR.policy
 install -Dm644 "$ROOT_DIR/assets/zalux.png" %{buildroot}/usr/share/icons/hicolor/256x256/apps/zalux-r.png
 
 %files
 /usr/bin/zalux-r
 /usr/share/applications/zalux-r.desktop
 /usr/share/metainfo/io.zalux.ZaluxR.metainfo.xml
+/usr/share/polkit-1/actions/io.zalux.ZaluxR.policy
 /usr/share/icons/hicolor/256x256/apps/zalux-r.png
 EOF
     rpmbuild --define "_topdir $top" -bb "$top/SPECS/zalux-r.spec"
